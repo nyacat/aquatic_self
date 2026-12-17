@@ -80,35 +80,25 @@ impl AnnounceRequest {
         let mut opt_numwant = None;
         let mut opt_key = None;
 
-        let query_string_bytes = query_string.as_bytes();
-
-        let mut ampersand_iter = ::memchr::memchr_iter(b'&', query_string_bytes);
-        let mut position = 0usize;
-
-        for equal_sign_index in ::memchr::memchr_iter(b'=', query_string_bytes) {
-            let segment_end = ampersand_iter.next().unwrap_or(query_string.len());
-
-            let key = query_string
-                .get(position..equal_sign_index)
-                .with_context(|| format!("no key at {}..{}", position, equal_sign_index))?;
-            let value = query_string
-                .get(equal_sign_index + 1..segment_end)
-                .with_context(|| {
-                    format!("no value at {}..{}", equal_sign_index + 1, segment_end)
-                })?;
-
+        for (key, value) in query_string
+            .split('&')
+            .filter_map(|field| field.split_once('='))
+        {
             match key {
                 "info_hash" => {
+                    anyhow::ensure!(opt_info_hash.is_none(), "duplicate info_hash");
                     let value = urldecode_20_bytes(value)?;
 
                     opt_info_hash = Some(InfoHash(value));
                 }
                 "peer_id" => {
+                    anyhow::ensure!(opt_peer_id.is_none(), "duplicate peer_id");
                     let value = urldecode_20_bytes(value)?;
 
                     opt_peer_id = Some(PeerId(value));
                 }
                 "port" => {
+                    anyhow::ensure!(opt_port.is_none(), "duplicate port");
                     opt_port = Some(value.parse::<u16>().with_context(|| "parse port")?);
                 }
                 "left" => {
@@ -124,8 +114,8 @@ impl AnnounceRequest {
                 }
                 "event" => {
                     event = value
-                        .parse::<AnnounceEvent>()
-                        .map_err(|err| anyhow::anyhow!("invalid event: {}", err))?;
+                        .parse()
+                        .map_err(|_: String| anyhow::anyhow!("invalid event"))?;
                 }
                 "compact" => {
                     if value != "1" {
@@ -141,15 +131,7 @@ impl AnnounceRequest {
                     }
                     opt_key = Some(::urlencoding::decode(value)?.into());
                 }
-                k => {
-                    ::log::debug!("ignored unrecognized key: {}", k)
-                }
-            }
-
-            if segment_end == query_string.len() {
-                break;
-            } else {
-                position = segment_end + 1;
+                _ => {}
             }
         }
 
@@ -201,38 +183,12 @@ impl ScrapeRequest {
 
         let mut info_hashes = Vec::new();
 
-        let query_string_bytes = query_string.as_bytes();
-
-        let mut ampersand_iter = ::memchr::memchr_iter(b'&', query_string_bytes);
-        let mut position = 0usize;
-
-        for equal_sign_index in ::memchr::memchr_iter(b'=', query_string_bytes) {
-            let segment_end = ampersand_iter.next().unwrap_or(query_string.len());
-
-            let key = query_string
-                .get(position..equal_sign_index)
-                .with_context(|| format!("no key at {}..{}", position, equal_sign_index))?;
-            let value = query_string
-                .get(equal_sign_index + 1..segment_end)
-                .with_context(|| {
-                    format!("no value at {}..{}", equal_sign_index + 1, segment_end)
-                })?;
-
-            match key {
-                "info_hash" => {
-                    let value = urldecode_20_bytes(value)?;
-
-                    info_hashes.push(InfoHash(value));
-                }
-                k => {
-                    ::log::debug!("ignored unrecognized key: {}", k)
-                }
-            }
-
-            if segment_end == query_string.len() {
-                break;
-            } else {
-                position = segment_end + 1;
+        for (key, value) in query_string
+            .split('&')
+            .filter_map(|field| field.split_once('='))
+        {
+            if key == "info_hash" {
+                info_hashes.push(InfoHash(urldecode_20_bytes(value)?));
             }
         }
 
@@ -283,8 +239,6 @@ impl Request {
     /// Therefore, these bytes must be converted to their equivalent multi-byte
     /// UTF-8 encodings.
     pub fn parse_http_get_path(path: &str) -> anyhow::Result<Self> {
-        ::log::debug!("request GET path: {}", path);
-
         let mut split_parts = path.splitn(2, '?');
 
         let location = split_parts.next().with_context(|| "no location")?;
@@ -324,10 +278,42 @@ mod tests {
         0x04, 0x0b, b'k', b'V', 0x3f, 0x5c, b'r', 0x14, 0xa6, 0xb7, 0x98, 0xad, b'C', 0xc3, 0xc9,
         b'.', 0x40, 0x24, 0x00, 0xb9,
     ];
-    static REFERENCE_PEER_ID: [u8; 20] = [
-        b'-', b'A', b'B', b'C', b'9', b'4', b'0', b'-', b'5', b'e', b'r', b't', b'6', b'9', b'm',
-        b'u', b'w', b'5', b't', b'8',
-    ];
+    static REFERENCE_PEER_ID: [u8; 20] = *b"-ABC940-5ert69muw5t8";
+
+    #[test]
+    fn announce_identity_and_destination_must_be_unambiguous() {
+        for duplicate in [
+            "peer_id=-ABC940-5ert69muw5t8",
+            "port=456",
+            "info_hash=aaaaaaaaaaaaaaaaaaaa",
+        ] {
+            assert!(
+                Request::parse_http_get_path(&format!("{ANNOUNCE_REQUEST_PATH}&{duplicate}"))
+                    .is_err()
+            );
+        }
+        let path = format!("{SCRAPE_REQUEST_PATH}&info_hash=aaaaaaaaaaaaaaaaaaaa");
+        assert!(
+            matches!(Request::parse_http_get_path(&path), Ok(Request::Scrape(req)) if req.info_hashes.len() == 2)
+        );
+    }
+
+    #[test]
+    fn extra_equals_and_unknown_flags_do_not_shift_subsequent_fields() {
+        let path = ANNOUNCE_REQUEST_PATH
+            .replace("port=12345", "flag&token=a=b==&port=12345")
+            .replace("4ab4b877", "word==");
+        let Request::Announce(announce) = Request::parse_http_get_path(&path).unwrap() else {
+            unreachable!()
+        };
+        assert_eq!(announce.port, 12345);
+        assert_eq!(announce.key.as_deref(), Some("word=="));
+        let path = SCRAPE_REQUEST_PATH.replace("?", "?token=a=b&");
+        assert_eq!(
+            Request::parse_http_get_path(&path).unwrap(),
+            Request::parse_http_get_path(SCRAPE_REQUEST_PATH).unwrap()
+        );
+    }
 
     fn get_reference_announce_request() -> Request {
         Request::Announce(AnnounceRequest {
@@ -415,15 +401,9 @@ mod tests {
             match request {
                 Request::Announce(AnnounceRequest {
                     key: Some(ref key), ..
-                }) => {
-                    if key.len() > 30 {
-                        return TestResult::discard();
-                    }
-                }
-                Request::Scrape(ScrapeRequest { ref info_hashes }) => {
-                    if info_hashes.is_empty() {
-                        return TestResult::discard();
-                    }
+                }) if key.len() > 30 => return TestResult::discard(),
+                Request::Scrape(ScrapeRequest { ref info_hashes }) if info_hashes.is_empty() => {
+                    return TestResult::discard()
                 }
                 _ => {}
             }

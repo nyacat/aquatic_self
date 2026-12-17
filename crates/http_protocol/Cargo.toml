@@ -29,8 +29,6 @@ compact_str = { version = "0.9", features = ["serde"] }
 hex = { version = "0.4", default-features = false }
 httparse = "1"
 itoa = "1"
-log = "0.4"
-memchr = "2"
 serde = { version = "1", features = ["derive"] }
 serde_bencode = "0.2"
 urlencoding = "2"

@@ -259,8 +259,6 @@ dependencies = [
  "hex",
  "httparse",
  "itoa",
- "log",
- "memchr",
  "quickcheck",
  "quickcheck_macros",
  "serde",

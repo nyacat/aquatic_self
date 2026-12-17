@@ -101,8 +101,8 @@ fn urldecode_20_bytes_slow(value: &str) -> anyhow::Result<[u8; 20]> {
 
 #[inline]
 fn decode_hex_byte(first: u8, second: u8) -> anyhow::Result<u8> {
-    let first = decode_hex_nibble(first).ok_or(anyhow::anyhow!("hex decode error"))?;
-    let second = decode_hex_nibble(second).ok_or(anyhow::anyhow!("hex decode error"))?;
+    let first = decode_hex_nibble(first).context("hex decode error")?;
+    let second = decode_hex_nibble(second).context("hex decode error")?;
 
     Ok((first << 4) | second)
 }
@@ -194,7 +194,7 @@ pub fn serialize_response_peers_ipv6<S>(
 where
     S: Serializer,
 {
-    let mut bytes = Vec::with_capacity(response_peers.len() * 6);
+    let mut bytes = Vec::with_capacity(response_peers.len() * 18);
 
     for peer in response_peers {
         bytes.extend_from_slice(&u128::from(peer.ip_address).to_be_bytes());
@@ -218,9 +218,9 @@ impl<'de> Visitor<'de> for ResponsePeersIpv4Visitor {
     where
         E: ::serde::de::Error,
     {
-        let chunks = value.chunks_exact(6);
+        let (chunks, rest) = value.as_chunks::<6>();
 
-        if !chunks.remainder().is_empty() {
+        if !rest.is_empty() {
             return Err(::serde::de::Error::custom("trailing bytes"));
         }
 
@@ -228,7 +228,7 @@ impl<'de> Visitor<'de> for ResponsePeersIpv4Visitor {
         let mut port_bytes = [0u8; 2];
 
         let peers = chunks
-            .into_iter()
+            .iter()
             .map(|chunk| {
                 ip_bytes.copy_from_slice(&chunk[0..4]);
                 port_bytes.copy_from_slice(&chunk[4..6]);
@@ -268,9 +268,9 @@ impl<'de> Visitor<'de> for ResponsePeersIpv6Visitor {
     where
         E: ::serde::de::Error,
     {
-        let chunks = value.chunks_exact(18);
+        let (chunks, rest) = value.as_chunks::<18>();
 
-        if !chunks.remainder().is_empty() {
+        if !rest.is_empty() {
             return Err(::serde::de::Error::custom("trailing bytes"));
         }
 
@@ -278,7 +278,7 @@ impl<'de> Visitor<'de> for ResponsePeersIpv6Visitor {
         let mut port_bytes = [0u8; 2];
 
         let peers = chunks
-            .into_iter()
+            .iter()
             .map(|chunk| {
                 ip_bytes.copy_from_slice(&chunk[0..16]);
                 port_bytes.copy_from_slice(&chunk[16..18]);
@@ -326,17 +326,17 @@ mod tests {
 
         assert_eq!(output.len(), 60);
 
-        for (i, chunk) in output.chunks_exact(3).enumerate() {
+        for (i, chunk) in output.as_chunks::<3>().0.iter().enumerate() {
             // Not perfect but should do the job
             let reference = [b'%', b'0', input[i] + 48];
 
-            let success = chunk == reference;
+            let success = *chunk == reference;
 
             if !success {
                 println!("failing index: {}", i);
             }
 
-            assert_eq!(chunk, reference);
+            assert_eq!(*chunk, reference);
         }
     }
 

@@ -8,6 +8,18 @@ use std::collections::BTreeMap;
 use super::common::*;
 use super::utils::*;
 
+// A generic Write implementation may accept only a prefix. Count a field
+// only after the entire slice has been written.
+trait WriteField: Write {
+    #[inline]
+    fn write_field(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.write_all(bytes)?;
+        Ok(bytes.len())
+    }
+}
+
+impl<W: Write> WriteField for W {}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Hash)]
 pub struct ResponsePeer<I: Eq> {
     pub ip_address: I,
@@ -64,54 +76,56 @@ impl AnnounceResponse {
     pub fn write_bytes<W: Write>(&self, output: &mut W) -> ::std::io::Result<usize> {
         let mut bytes_written = 0usize;
 
-        bytes_written += output.write(b"d8:completei")?;
-        bytes_written += output.write(itoa::Buffer::new().format(self.complete).as_bytes())?;
+        bytes_written += output.write_field(b"d8:completei")?;
+        bytes_written +=
+            output.write_field(itoa::Buffer::new().format(self.complete).as_bytes())?;
 
-        bytes_written += output.write(b"e10:incompletei")?;
-        bytes_written += output.write(itoa::Buffer::new().format(self.incomplete).as_bytes())?;
+        bytes_written += output.write_field(b"e10:incompletei")?;
+        bytes_written +=
+            output.write_field(itoa::Buffer::new().format(self.incomplete).as_bytes())?;
 
-        bytes_written += output.write(b"e8:intervali")?;
-        bytes_written += output.write(
+        bytes_written += output.write_field(b"e8:intervali")?;
+        bytes_written += output.write_field(
             itoa::Buffer::new()
                 .format(self.announce_interval)
                 .as_bytes(),
         )?;
 
-        bytes_written += output.write(b"e5:peers")?;
-        bytes_written += output.write(
+        bytes_written += output.write_field(b"e5:peers")?;
+        bytes_written += output.write_field(
             itoa::Buffer::new()
                 .format(self.peers.0.len() * 6)
                 .as_bytes(),
         )?;
-        bytes_written += output.write(b":")?;
+        bytes_written += output.write_field(b":")?;
         for peer in self.peers.0.iter() {
-            bytes_written += output.write(&u32::from(peer.ip_address).to_be_bytes())?;
-            bytes_written += output.write(&peer.port.to_be_bytes())?;
+            bytes_written += output.write_field(&u32::from(peer.ip_address).to_be_bytes())?;
+            bytes_written += output.write_field(&peer.port.to_be_bytes())?;
         }
 
-        bytes_written += output.write(b"6:peers6")?;
-        bytes_written += output.write(
+        bytes_written += output.write_field(b"6:peers6")?;
+        bytes_written += output.write_field(
             itoa::Buffer::new()
                 .format(self.peers6.0.len() * 18)
                 .as_bytes(),
         )?;
-        bytes_written += output.write(b":")?;
+        bytes_written += output.write_field(b":")?;
         for peer in self.peers6.0.iter() {
-            bytes_written += output.write(&u128::from(peer.ip_address).to_be_bytes())?;
-            bytes_written += output.write(&peer.port.to_be_bytes())?;
+            bytes_written += output.write_field(&u128::from(peer.ip_address).to_be_bytes())?;
+            bytes_written += output.write_field(&peer.port.to_be_bytes())?;
         }
 
         if let Some(ref warning_message) = self.warning_message {
             let message_bytes = warning_message.as_bytes();
 
-            bytes_written += output.write(b"15:warning message")?;
+            bytes_written += output.write_field(b"15:warning message")?;
             bytes_written +=
-                output.write(itoa::Buffer::new().format(message_bytes.len()).as_bytes())?;
-            bytes_written += output.write(b":")?;
-            bytes_written += output.write(message_bytes)?;
+                output.write_field(itoa::Buffer::new().format(message_bytes.len()).as_bytes())?;
+            bytes_written += output.write_field(b":")?;
+            bytes_written += output.write_field(message_bytes)?;
         }
 
-        bytes_written += output.write(b"e")?;
+        bytes_written += output.write_field(b"e")?;
 
         Ok(bytes_written)
     }
@@ -127,21 +141,24 @@ impl ScrapeResponse {
     pub fn write_bytes<W: Write>(&self, output: &mut W) -> ::std::io::Result<usize> {
         let mut bytes_written = 0usize;
 
-        bytes_written += output.write(b"d5:filesd")?;
+        bytes_written += output.write_field(b"d5:filesd")?;
 
         for (info_hash, statistics) in self.files.iter() {
-            bytes_written += output.write(b"20:")?;
-            bytes_written += output.write(&info_hash.0)?;
-            bytes_written += output.write(b"d8:completei")?;
+            bytes_written += output.write_field(b"20:")?;
+            bytes_written += output.write_field(&info_hash.0)?;
+            bytes_written += output.write_field(b"d8:completei")?;
             bytes_written +=
-                output.write(itoa::Buffer::new().format(statistics.complete).as_bytes())?;
-            bytes_written += output.write(b"e10:downloadedi0e10:incompletei")?;
+                output.write_field(itoa::Buffer::new().format(statistics.complete).as_bytes())?;
+            bytes_written += output.write_field(b"e10:downloadedi")?;
             bytes_written +=
-                output.write(itoa::Buffer::new().format(statistics.incomplete).as_bytes())?;
-            bytes_written += output.write(b"ee")?;
+                output.write_field(itoa::Buffer::new().format(statistics.downloaded).as_bytes())?;
+            bytes_written += output.write_field(b"e10:incompletei")?;
+            bytes_written +=
+                output.write_field(itoa::Buffer::new().format(statistics.incomplete).as_bytes())?;
+            bytes_written += output.write_field(b"ee")?;
         }
 
-        bytes_written += output.write(b"ee")?;
+        bytes_written += output.write_field(b"ee")?;
 
         Ok(bytes_written)
     }
@@ -165,11 +182,12 @@ impl FailureResponse {
 
         let reason_bytes = self.failure_reason.as_bytes();
 
-        bytes_written += output.write(b"d14:failure reason")?;
-        bytes_written += output.write(itoa::Buffer::new().format(reason_bytes.len()).as_bytes())?;
-        bytes_written += output.write(b":")?;
-        bytes_written += output.write(reason_bytes)?;
-        bytes_written += output.write(b"e")?;
+        bytes_written += output.write_field(b"d14:failure reason")?;
+        bytes_written +=
+            output.write_field(itoa::Buffer::new().format(reason_bytes.len()).as_bytes())?;
+        bytes_written += output.write_field(b":")?;
+        bytes_written += output.write_field(reason_bytes)?;
+        bytes_written += output.write_field(b"e")?;
 
         Ok(bytes_written)
     }
@@ -236,7 +254,7 @@ impl quickcheck::Arbitrary for ScrapeStatistics {
         Self {
             complete: usize::arbitrary(g),
             incomplete: usize::arbitrary(g),
-            downloaded: 0,
+            downloaded: usize::arbitrary(g),
         }
     }
 }
@@ -278,6 +296,28 @@ mod tests {
     use quickcheck_macros::*;
 
     use super::*;
+
+    #[test]
+    fn handles_short_writes_and_counts_complete_fields() {
+        #[derive(Default)]
+        struct Sink(Vec<u8>);
+
+        impl Write for Sink {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                let n = buf.len().min(2);
+                self.0.extend_from_slice(&buf[..n]);
+                Ok(n)
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut sink = Sink::default();
+        let failure = FailureResponse::new("test");
+        let expected = b"d14:failure reason4:teste";
+        assert_eq!(failure.write_bytes(&mut sink).unwrap(), expected.len());
+        assert_eq!(sink.0, expected);
+    }
 
     #[quickcheck]
     fn test_announce_response_to_bytes(response: AnnounceResponse) -> bool {
