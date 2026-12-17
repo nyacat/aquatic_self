@@ -36,12 +36,7 @@ pub struct Config {
     pub protocol: ProtocolConfig,
     pub cleaning: CleaningConfig,
     pub privileges: PrivilegeConfig,
-    /// Static index.html configuration
-    ///
-    /// The file is read on start and when the program receives `SIGUSR1`. If
-    /// initial reading fails, the program exits. Later failures result in an
-    /// error-level log message, while successful updates result in an info-level
-    /// log message.
+    /// Optional home page, reloaded on SIGUSR1.
     pub static_index: StaticIndexConfig,
     /// Access list configuration
     ///
@@ -81,7 +76,8 @@ impl aquatic_common::cli::Config for Config {
 #[derive(Clone, Debug, PartialEq, TomlConfig, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct StaticIndexConfig {
-    /// Path to static index.html file.
+    /// With an empty path use ./index.html if present, otherwise a built-in page.
+    /// An explicit path must be readable at startup. Failed reloads retain the old page.
     ///
     /// If using chroot mode, path must be relative to new root.
     pub path: PathBuf,
@@ -90,7 +86,7 @@ pub struct StaticIndexConfig {
 impl Default for StaticIndexConfig {
     fn default() -> Self {
         Self {
-            path: "./index.html".into(),
+            path: PathBuf::new(),
         }
     }
 }

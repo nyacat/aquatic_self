@@ -1,4 +1,4 @@
-use std::{fs, path::PathBuf, sync::Arc};
+use std::{fs, path::Path, sync::Arc};
 
 use aquatic_common::access_list::AccessListArcSwap;
 use aquatic_common::CanonicalSocketAddr;
@@ -58,7 +58,7 @@ pub struct StaticIndex {
 }
 
 impl StaticIndex {
-    pub fn create_from_path(path: &PathBuf) -> anyhow::Result<Self> {
+    pub fn create_from_path(path: &Path) -> anyhow::Result<Self> {
         let body = fs::read(path)?;
 
         Ok(Self { body: body.into() })
@@ -83,7 +83,12 @@ pub type StaticIndexCache = Cache<Arc<StaticIndexArcSwap>, Arc<StaticIndex>>;
 
 impl StaticIndexUpdate for StaticIndexArcSwap {
     fn update(&self, config: &StaticIndexConfig) -> anyhow::Result<()> {
-        self.store(Arc::new(StaticIndex::create_from_path(&config.path)?));
+        let path = if config.path.as_os_str().is_empty() {
+            Path::new("./index.html")
+        } else {
+            &config.path
+        };
+        self.store(Arc::new(StaticIndex::create_from_path(path)?));
 
         Ok(())
     }
@@ -91,6 +96,20 @@ impl StaticIndexUpdate for StaticIndexArcSwap {
 
 pub fn create_static_index_cache(arc_swap: &Arc<StaticIndexArcSwap>) -> StaticIndexCache {
     Cache::from(Arc::clone(arc_swap))
+}
+
+/// Fall back only on the first load. A subsequent failed reload preserves the last good page.
+pub fn initial_static_index(config: &StaticIndexConfig) -> anyhow::Result<StaticIndex> {
+    if !config.path.as_os_str().is_empty() {
+        return StaticIndex::create_from_path(&config.path);
+    }
+    match fs::read("index.html") {
+        Ok(body) => Ok(StaticIndex { body: body.into() }),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(StaticIndex {
+            body: Arc::from(&b"<!doctype html><title>aquatic</title>HTTP BitTorrent tracker"[..]),
+        }),
+        Err(err) => Err(err.into()),
+    }
 }
 
 pub fn update_static_index(
@@ -101,6 +120,11 @@ pub fn update_static_index(
         Ok(()) => {
             ::log::info!("Static index updated")
         }
+        Err(err)
+            if config.path.as_os_str().is_empty()
+                && err
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) => {}
         Err(err) => {
             ::log::error!("Updating static index failed: {:#}", err);
 
@@ -111,7 +135,7 @@ pub fn update_static_index(
     Ok(())
 }
 
-#[derive(Default, Clone)]
+#[derive(Clone)]
 pub struct State {
     pub access_list: Arc<AccessListArcSwap>,
     pub static_index: Arc<StaticIndexArcSwap>,

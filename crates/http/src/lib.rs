@@ -33,9 +33,13 @@ pub fn run(config: Config) -> ::anyhow::Result<()> {
         ));
     }
 
-    let state = State::default();
+    let state = State {
+        static_index: Arc::new(ArcSwap::from_pointee(
+            common::initial_static_index(&config.static_index).context("load static index")?,
+        )),
+        access_list: Default::default(),
+    };
 
-    update_static_index(&config.static_index, &state.static_index)?;
     update_access_list(&config.access_list, &state.access_list)?;
 
     let request_mesh_builder = MeshBuilder::partial(
