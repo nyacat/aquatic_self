@@ -1,0 +1,62 @@
+# Cloudflare directly connects to the tracker. Merge with your origin settings.
+# Adjust CPU allocation, listener addresses, TLS files and working directory.
+socket_workers = 4
+swarm_workers = 2
+log_level = "info"
+
+[network]
+use_ipv4 = true
+use_ipv6 = true
+address_ipv4 = "0.0.0.0:443"
+address_ipv6 = "[::]:443"
+enable_tls = true
+tls_certificate_path = "./fullchain.pem"
+tls_private_key_path = "./privkey.pk8.pem"
+tcp_backlog = 4096
+keep_alive = true
+keep_alive_idle_timeout_ms = 120000
+request_read_timeout_ms = 10000
+internal_response_timeout_ms = 10000
+
+runs_behind_reverse_proxy = true
+reverse_proxy_ip_header_name = "CF-Connecting-IP"
+# Snapshot 2026-12-17. Check https://www.cloudflare.com/ips/ before deploying.
+trusted_proxies = [
+    "173.245.48.0/20", "103.21.244.0/22", "103.22.200.0/22", "103.31.4.0/22",
+    "141.101.64.0/18", "108.162.192.0/18", "190.93.240.0/20", "188.114.96.0/20",
+    "197.234.240.0/22", "198.41.128.0/17", "162.158.0.0/15", "104.16.0.0/13",
+    "104.24.0.0/14", "172.64.0.0/13", "131.0.72.0/22",
+    "2400:cb00::/32", "2606:4700::/32", "2803:f800::/32", "2405:b500::/32",
+    "2405:8100::/32", "2a06:98c0::/29", "2c0f:f248::/32",
+]
+
+[protocol]
+enable_scrape = false
+max_scrape_torrents = 100
+max_peers = 50
+peer_announce_interval = 120
+
+[clients]
+require_whitelist = true
+# For example, ["-XY=MyClient"]. This extends the built-in pairs.
+extra_clients = []
+blocked_peer_prefixes = []
+blocked_user_agents = ["markscan", "maskscan", "crawler", "spider", "googlebot", "bingbot"]
+blocklist_path = "./blocked-ips.txt"
+unban_path = "./unban-ips.txt"
+ban_threshold = 5
+violation_window_secs = 60
+ban_secs = 3600
+rate_window_secs = 60
+max_requests_per_window = 2400
+max_torrents_per_window = 1200
+rate_observe_only = false
+max_tracked_ips = 1048576
+
+[cleaning]
+max_connection_idle = 180
+connection_cleaning_interval = 30
+
+[metrics]
+run_prometheus_endpoint = true
+prometheus_endpoint_address = "127.0.0.1:9000"

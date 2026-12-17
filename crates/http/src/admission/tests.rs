@@ -14,6 +14,29 @@ fn allowed(policy: &Admission, ip: IpAddr) -> bool {
     policy.admit(ip, &announce("-qB5040-"), Some(UA)).is_ok()
 }
 
+#[cfg(feature = "metrics")]
+#[test]
+fn cloudflare_example_trusts_only_configured_sources() {
+    let mut cfg: Config =
+        aquatic_toml_config::toml::from_str(include_str!("../../production-cloudflare.toml"))
+            .unwrap();
+    cfg.validate().unwrap();
+    assert!(cfg.network.runs_behind_reverse_proxy);
+    assert_eq!(cfg.network.reverse_proxy_ip_header_name, "CF-Connecting-IP");
+    assert!(!cfg.protocol.enable_scrape);
+    assert!(cfg.clients.require_whitelist);
+    assert!(cfg.metrics.prometheus_endpoint_address.ip().is_loopback());
+    cfg.clients.blocklist_path =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(&cfg.clients.blocklist_path);
+    let policy = Admission::new(&cfg).unwrap();
+    for ip in ["104.16.1.2", "::ffff:104.16.1.2", "2606:4700::1234"] {
+        assert!(policy.trusts(ip.parse().unwrap()));
+    }
+    for ip in ["104.28.0.1", "127.0.0.1", "::1", "2001:db8::1"] {
+        assert!(!policy.trusts(ip.parse().unwrap()));
+    }
+}
+
 #[test]
 fn mapped_ipv4_cidrs_match_only_the_corresponding_ipv4_network() {
     let nets = Networks::parse(["::ffff:192.0.2.0/120", "2001:db8::/32"].into_iter()).unwrap();

@@ -50,10 +50,26 @@ Generate the configuration file:
 Make necessary adjustments to the file. You will likely want to adjust
 listening addresses under the `network` section.
 
-To run over TLS, configure certificate and private key files.
+For TLS, configure a PEM certificate chain and an unencrypted PKCS#8 PEM key.
+The home page uses `./index.html` when available. Set `static_index.path` to
+require a specific file.
 
-Running behind a reverse proxy is supported. Please refer to the config file
-for details.
+**Before upgrading a reverse-proxied tracker**, set `network.trusted_proxies`
+to the IPs or CIDRs of your direct proxies. Proxy mode accepts only loopback
+connections by default. For direct Cloudflare origins see the
+[production example](production-cloudflare.toml) and
+[中文部署与解封说明](PRODUCTION.zh-CN.md).
+
+By default, `GET /announce` requires a recognized pair of peer ID and
+User-Agent. Extend the built-in list with `clients.extra_clients` entries
+such as `"-XY=MyClient"`. Anonymous clients can be rejected. Five consecutive
+violations within 60 seconds block the visitor IP for one hour. The home page
+is independent of this policy. Use `GET /` or `HEAD /` for health checks.
+
+Set `clients.blocklist_path` to an existing [IP/CIDR file](blocked-ips.txt).
+Send `SIGUSR1` after edits. To clear a temporary ban, write the target
+addresses to `clients.unban_path` and send the same signal. Changing TOML
+requires a restart.
 
 ### Running
 
@@ -79,8 +95,10 @@ tracker to run on port 3000, people can now use it by adding the URL
 
 ### Load testing
 
-A load test application is available. It supports generation and loading of
-configuration files in a similar manner to the tracker application.
+The load tester uses synthetic IDs and omits the User-Agent. For an isolated
+loopback test, set `require_whitelist = false`, `max_requests_per_window = 0`
+and `max_torrents_per_window = 0` in the test tracker's `[clients]` section.
+Keep these overrides out of the public configuration.
 
 After starting the tracker, run the load tester:
 
@@ -103,7 +121,9 @@ Implements:
     * Only compact responses are supported
   * [BEP 023]: Compact HTTP responses
   * [BEP 007]: IPv6 support
-  * [BEP 048]: HTTP scrape support. Notes:
+  * [BEP 048]: HTTP scrape support
+    * Disabled by default. Set `protocol.enable_scrape = true` to register `GET /scrape`.
+    * Requires a recognized User-Agent when the allowlist is enabled.
     * Doesn't allow full scrapes, i.e. of all registered info hashes
 
 `aquatic_http` has not been tested as much as `aquatic_udp`, but likely works
