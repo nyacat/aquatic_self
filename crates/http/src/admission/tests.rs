@@ -1,4 +1,4 @@
-use std::net::Ipv4Addr;
+use std::{net::Ipv4Addr, time::Duration};
 
 use super::*;
 
@@ -78,4 +78,125 @@ fn rejects_mismatch_missing_headers_spoofed_products_and_explicit_denies() {
             .is_err());
         assert!(allowed(&policy, IP));
     }
+}
+
+#[test]
+fn consecutive_violations_reset_on_success_and_share_across_threads() {
+    let policy = Arc::new(Admission::new(&Config::default()).unwrap());
+    for _ in 0..4 {
+        assert!(policy.admit(IP, "/announce", None).is_err());
+    }
+    assert!(allowed(&policy, IP));
+    std::thread::scope(|scope| {
+        for _ in 0..5 {
+            let policy = policy.clone();
+            scope.spawn(move || assert!(policy.admit(IP, &announce("-qB5040-"), None).is_err()));
+        }
+    });
+    assert!(!allowed(&policy, IP));
+    assert!(!allowed(&policy, "::ffff:127.0.0.1".parse().unwrap()));
+    assert!(allowed(&policy, "::1".parse().unwrap()));
+    assert!(allowed(&policy, "127.0.0.2".parse().unwrap()));
+}
+
+#[test]
+fn sliding_strikes_expire_and_bans_do_not_extend() {
+    let mut shard = Shard::default();
+    let cfg = ClientConfig::default();
+    let start = Instant::now();
+    let at = |n| start + Duration::from_secs(n);
+    for n in [0, 20, 30, 40, 61] {
+        shard.violation(IP, at(n), &cfg);
+    }
+    assert!(!shard.banned(IP, at(61), &cfg));
+    shard.violation(IP, at(62), &cfg);
+    assert!(shard.banned(IP, at(62), &cfg));
+    assert!(shard.banned(IP, at(3661), &cfg));
+    assert!(!shard.banned(IP, at(3662), &cfg));
+}
+
+#[test]
+fn rate_and_distinct_hash_limits_cover_scrape_and_can_observe() {
+    let mut cfg = Config::default();
+    cfg.clients.max_requests_per_window = 2;
+    cfg.clients.max_torrents_per_window = 1;
+    let policy = Admission::new(&cfg).unwrap();
+    assert!(allowed(&policy, IP));
+    assert!(policy.admit(IP, SCRAPE, Some(UA)).is_ok());
+    assert!(!allowed(&policy, IP));
+    let other = "192.0.2.1".parse().unwrap();
+    let two = format!("{SCRAPE}&info_hash=bbbbbbbbbbbbbbbbbbbb");
+    assert!(policy.admit(other, &two, Some(UA)).is_err());
+    cfg.clients.rate_observe_only = true;
+    let policy = Admission::new(&cfg).unwrap();
+    for _ in 0..8 {
+        assert!(policy.admit(IP, &two, Some(UA)).is_ok());
+    }
+    assert!(allowed(&policy, IP));
+}
+
+#[test]
+fn rate_window_expires_and_full_tables_preserve_existing_bans() {
+    let cfg = ClientConfig {
+        max_tracked_ips: SHARDS,
+        max_requests_per_window: 1,
+        ban_threshold: 1,
+        ..Default::default()
+    };
+    let request = Request::parse_http_get_path(SCRAPE).unwrap();
+    let other = "192.0.2.1".parse().unwrap();
+    let mut shard = Shard::default();
+    let now = Instant::now();
+    let later = now + Duration::from_secs(cfg.rate_window_secs.into());
+    let hash = RandomState::new();
+    assert_eq!(shard.check_rate(IP, now, &cfg, &request, &hash), None);
+    assert_eq!(
+        shard.check_rate(IP, now, &cfg, &request, &hash),
+        Some("request_rate")
+    );
+    assert_eq!(shard.check_rate(other, now, &cfg, &request, &hash), None);
+    assert_eq!(shard.check_rate(IP, later, &cfg, &request, &hash), None);
+    shard.violation(IP, later, &cfg);
+    shard.violation(other, later, &cfg);
+    assert!(shard.banned(IP, later, &cfg));
+    assert!(!shard.banned(other, later, &cfg));
+    shard.clean(later + Duration::from_secs(cfg.ban_secs.into()), &cfg, None);
+    let after = later + Duration::from_secs(cfg.ban_secs.into());
+    shard.violation(other, after, &cfg);
+    assert!(shard.banned(other, after, &cfg));
+}
+
+#[test]
+fn invalid_reload_keeps_previous_networks_and_unban_is_one_shot() {
+    let dir = std::env::temp_dir().join(format!("aquatic-http-rules-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let mut cfg = Config::default();
+    cfg.clients.blocklist_path = dir.join("permanent");
+    cfg.clients.unban_path = dir.join("unban");
+    let blocklist = &cfg.clients.blocklist_path;
+    std::fs::write(blocklist, "192.0.2.0/24 # v4\n192.0.2.1\n2001:db8::/32\n").unwrap();
+    let policy = Admission::new(&cfg).unwrap();
+    let v4 = "192.0.2.255".parse().unwrap();
+    assert!(!allowed(&policy, v4));
+    assert!(!allowed(&policy, "2001:db8::1".parse().unwrap()));
+    assert!(allowed(&policy, "2001:db9::1".parse().unwrap()));
+    std::fs::write(blocklist, "bad").unwrap();
+    assert!(policy.reload().is_err());
+    assert!(!allowed(&policy, v4));
+    std::fs::write(blocklist, "").unwrap();
+    let ban = || {
+        for _ in 0..5 {
+            assert!(policy.admit(IP, "/announce", None).is_err());
+        }
+    };
+    ban();
+    assert!(!allowed(&policy, IP));
+    std::fs::write(&cfg.clients.unban_path, "127.0.0.0/24").unwrap();
+    policy.reload().unwrap();
+    assert!(allowed(&policy, IP));
+    assert!(allowed(&policy, v4));
+    ban();
+    policy.reload().unwrap();
+    assert!(!allowed(&policy, IP));
+    std::fs::remove_dir_all(dir).unwrap();
 }

@@ -1,4 +1,4 @@
-use std::net::IpAddr;
+use std::{fs, net::IpAddr, path::Path, time::SystemTime};
 
 use anyhow::{Context, Result};
 use ipnet::IpNet;
@@ -44,6 +44,15 @@ impl Networks {
         Ok(Self(merged))
     }
 
+    pub(super) fn load(path: &Path) -> Result<Self> {
+        if path.as_os_str().is_empty() {
+            return Ok(Self::default());
+        }
+        let contents =
+            fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
+        Self::parse(contents.lines()).with_context(|| format!("parse {}", path.display()))
+    }
+
     pub(super) fn contains(&self, ip: IpAddr) -> bool {
         let i = self.0.partition_point(|&(first, _)| first <= ip);
         i > 0 && self.0[i - 1].1 >= ip
@@ -51,5 +60,18 @@ impl Networks {
 
     pub(super) fn is_empty(&self) -> bool {
         self.0.is_empty()
+    }
+}
+
+// Never truncate or unlink an operator-supplied file. A subsequent, unrelated
+// SIGUSR1 must not replay the same unban when a client has since been banned again.
+pub(super) fn unban_timestamp(path: &Path) -> Result<Option<SystemTime>> {
+    if path.as_os_str().is_empty() {
+        return Ok(None);
+    }
+    match fs::metadata(path) {
+        Ok(meta) => Ok(Some(meta.modified()?)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
     }
 }

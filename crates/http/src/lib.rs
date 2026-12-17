@@ -138,6 +138,8 @@ pub fn run(config: Config) -> ::anyhow::Result<()> {
         join_handles.push((WorkerType::Prometheus, handle));
     }
 
+    let admission = state.admission.clone();
+
     // Spawn signal handler thread
     {
         let handle: JoinHandle<anyhow::Result<()>> = Builder::new()
@@ -146,6 +148,9 @@ pub fn run(config: Config) -> ::anyhow::Result<()> {
                 for signal in &mut signals {
                     match signal {
                         SIGUSR1 => {
+                            if let Err(err) = state.admission.reload() {
+                                ::log::error!("Could not reload IP rules: {err:#}");
+                            }
                             let _ = update_static_index(&config.static_index, &state.static_index);
                             let _ = update_access_list(&config.access_list, &state.access_list);
 
@@ -195,6 +200,8 @@ pub fn run(config: Config) -> ::anyhow::Result<()> {
             }
         }
 
-        sleep(Duration::from_secs(5));
+        // Sweep a portion of the IP tables outside the socket executors.
+        admission.clean_next_shards();
+        sleep(Duration::from_secs(1));
     }
 }

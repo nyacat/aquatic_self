@@ -127,6 +127,23 @@ impl Config {
                 );
             }
         }
+        let clients = &self.clients;
+        ensure!(
+            clients.ban_threshold > 0
+                && clients.violation_window_secs > 0
+                && clients.ban_secs > 0
+                && clients.rate_window_secs > 0,
+            "Client windows, ban threshold and duration must be positive"
+        );
+        ensure!(
+            clients.max_tracked_ips >= 256,
+            "max_tracked_ips must be at least 256"
+        );
+        ensure!(
+            clients.blocklist_path.as_os_str().is_empty()
+                || clients.blocklist_path != clients.unban_path,
+            "blocklist_path and unban_path must differ"
+        );
         Ok(())
     }
 }
@@ -142,6 +159,23 @@ pub struct ClientConfig {
     pub blocked_peer_prefixes: Vec<String>,
     /// Case-insensitive substrings that override the allowlist.
     pub blocked_user_agents: Vec<String>,
+    /// Optional file with one IP or CIDR per line, reloaded on SIGUSR1.
+    pub blocklist_path: PathBuf,
+    /// On SIGUSR1 read a newly written list of IPs or CIDRs to clear temporary bans and counters.
+    pub unban_path: PathBuf,
+    /// Consecutive policy violations within the sliding window that trigger a temporary ban.
+    pub ban_threshold: u8,
+    pub violation_window_secs: u32,
+    pub ban_secs: u32,
+    /// Per-IP traffic counters use a fixed window starting on first use.
+    pub rate_window_secs: u32,
+    /// Set either limit to zero to disable it.
+    pub max_requests_per_window: u32,
+    pub max_torrents_per_window: u32,
+    /// Count rate violations without rejecting them. Explicit identity rules still apply.
+    pub rate_observe_only: bool,
+    /// Total per-table capacity shared across socket workers and split across 256 shards.
+    pub max_tracked_ips: usize,
 }
 
 impl Default for ClientConfig {
@@ -161,6 +195,16 @@ impl Default for ClientConfig {
             .into_iter()
             .map(String::from)
             .collect(),
+            blocklist_path: PathBuf::new(),
+            unban_path: "./unban-ips.txt".into(),
+            ban_threshold: 5,
+            violation_window_secs: 60,
+            ban_secs: 3600,
+            rate_window_secs: 60,
+            max_requests_per_window: 2400,
+            max_torrents_per_window: 1200,
+            rate_observe_only: false,
+            max_tracked_ips: 1_048_576,
         }
     }
 }
@@ -380,6 +424,8 @@ mod tests {
             |cfg: &mut Config| cfg.network.internal_response_timeout_ms = 0,
             |cfg: &mut Config| cfg.cleaning.torrent_cleaning_interval = 0,
             |cfg: &mut Config| cfg.cleaning.connection_cleaning_interval = 0,
+            |cfg: &mut Config| cfg.clients.ban_threshold = 0,
+            |cfg: &mut Config| cfg.clients.max_tracked_ips = 0,
             |cfg: &mut Config| {
                 cfg.protocol.enable_scrape = true;
                 cfg.protocol.max_scrape_torrents = 0;
