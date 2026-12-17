@@ -83,7 +83,7 @@ pub mod __private {
     }
 
     macro_rules! impl_trait {
-        ($ident:ident) => {
+        ($ident:ty) => {
             impl Private for $ident {
                 fn __to_string(&self, comment: Option<String>, field_name: String) -> String {
                     let mut output = String::new();
@@ -120,6 +120,7 @@ pub mod __private {
     impl_trait!(bool);
 
     impl_trait!(String);
+    impl_trait!(Vec<String>);
 
     impl_trait!(PathBuf);
     impl_trait!(SocketAddr);
