@@ -138,43 +138,26 @@ pub async fn run_socket_worker(
     opt_tls_config: Option<Arc<ArcSwap<RustlsConfig>>>,
     request_mesh_builder: MeshBuilder<ChannelRequest, Partial>,
     response_mesh_builder: MeshBuilder<ChannelResponse, Partial>,
-    mut priv_droppers: Vec<PrivilegeDropper>,
+    priv_dropper: PrivilegeDropper,
     server_start_instant: ServerStartInstant,
     worker_index: usize,
 ) -> anyhow::Result<()> {
     let config = Rc::new(config);
 
-    let tcp_listeners = {
-        let opt_listener_ipv4 = if config.network.use_ipv4 {
-            let priv_dropper = priv_droppers
-                .pop()
-                .ok_or(anyhow::anyhow!("no enough priv droppers"))?;
-            let socket =
-                create_tcp_listener(&config, priv_dropper, config.network.address_ipv4.into())
-                    .context("create tcp listener")?;
-
-            Some(socket)
-        } else {
-            None
-        };
-        let opt_listener_ipv6 = if config.network.use_ipv6 {
-            let priv_dropper = priv_droppers
-                .pop()
-                .ok_or(anyhow::anyhow!("no enough priv droppers"))?;
-            let socket =
-                create_tcp_listener(&config, priv_dropper, config.network.address_ipv6.into())
-                    .context("create tcp listener")?;
-
-            Some(socket)
-        } else {
-            None
-        };
-
-        [opt_listener_ipv4, opt_listener_ipv6]
-            .into_iter()
-            .flatten()
-            .collect::<Vec<_>>()
-    };
+    let mut tcp_listeners = Vec::with_capacity(2);
+    if config.network.use_ipv4 {
+        tcp_listeners.push(create_tcp_listener(
+            &config,
+            config.network.address_ipv4.into(),
+        )?);
+    }
+    if config.network.use_ipv6 {
+        tcp_listeners.push(create_tcp_listener(
+            &config,
+            config.network.address_ipv6.into(),
+        )?);
+    }
+    priv_dropper.after_socket_creation()?;
 
     let (request_senders, _) = request_mesh_builder
         .join(Role::Producer)
@@ -489,11 +472,7 @@ async fn clean_connections(
     ))
 }
 
-fn create_tcp_listener(
-    config: &Config,
-    priv_dropper: PrivilegeDropper,
-    address: SocketAddr,
-) -> anyhow::Result<TcpListener> {
+fn create_tcp_listener(config: &Config, address: SocketAddr) -> anyhow::Result<TcpListener> {
     let socket = if address.is_ipv4() {
         socket2::Socket::new(
             socket2::Domain::IPV4,
@@ -527,8 +506,6 @@ fn create_tcp_listener(
     socket
         .listen(config.network.tcp_backlog)
         .with_context(|| format!("socket: listen on {}", address))?;
-
-    priv_dropper.after_socket_creation()?;
 
     Ok(unsafe { TcpListener::from_raw_fd(socket.into_raw_fd()) })
 }
