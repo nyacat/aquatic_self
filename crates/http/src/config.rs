@@ -39,6 +39,8 @@ pub struct Config {
     pub protocol: ProtocolConfig,
     pub cleaning: CleaningConfig,
     pub privileges: PrivilegeConfig,
+    /// HTTP tracker admission rules. These do not apply to the home page.
+    pub clients: ClientConfig,
     /// Optional home page, reloaded on SIGUSR1.
     pub static_index: StaticIndexConfig,
     /// Access list configuration
@@ -63,6 +65,7 @@ impl Default for Config {
             cleaning: CleaningConfig::default(),
             privileges: PrivilegeConfig::default(),
             static_index: StaticIndexConfig::default(),
+            clients: ClientConfig::default(),
             access_list: AccessListConfig::default(),
             #[cfg(feature = "metrics")]
             metrics: Default::default(),
@@ -121,6 +124,40 @@ impl Config {
             }
         }
         Ok(())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, TomlConfig, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ClientConfig {
+    /// Require a matching peer ID and User-Agent for announce, and a recognized User-Agent for scrape.
+    pub require_whitelist: bool,
+    /// Additional peer prefix and User-Agent product pairs such as "-XY=MyClient".
+    pub extra_clients: Vec<String>,
+    /// Case-sensitive peer ID prefixes that override the allowlist.
+    pub blocked_peer_prefixes: Vec<String>,
+    /// Case-insensitive substrings that override the allowlist.
+    pub blocked_user_agents: Vec<String>,
+}
+
+impl Default for ClientConfig {
+    fn default() -> Self {
+        Self {
+            require_whitelist: true,
+            extra_clients: Vec::new(),
+            blocked_peer_prefixes: Vec::new(),
+            blocked_user_agents: [
+                "markscan",
+                "maskscan",
+                "crawler",
+                "spider",
+                "googlebot",
+                "bingbot",
+            ]
+            .into_iter()
+            .map(String::from)
+            .collect(),
+        }
     }
 }
 

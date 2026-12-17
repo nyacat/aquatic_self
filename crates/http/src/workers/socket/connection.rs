@@ -280,8 +280,11 @@ where
                                     )),
                                     None => self.peer_addr,
                                 };
-                                let request = Request::parse_http_get_path(path)
-                                    .map_err(request_parse_error_response);
+                                let request = self.socket_worker_state.admission.admit(
+                                    peer.get().ip(),
+                                    path,
+                                    parsed.user_agent,
+                                );
                                 Incoming::Tracker(peer, request)
                             }
                         };
@@ -611,10 +614,6 @@ fn required_peer_ip_header_missing_error(err: anyhow::Error) -> ConnectionError 
     ConnectionError::RequestParse(err.context("required peer ip header missing or invalid"))
 }
 
-fn request_parse_error_response(err: anyhow::Error) -> Response {
-    Response::Failure(FailureResponse::new(format!("Invalid request: {:#}", err)))
-}
-
 fn internal_error_response() -> Response {
     Response::Failure(FailureResponse::new("Tracker temporarily unavailable"))
 }
@@ -631,7 +630,7 @@ mod tests {
         response::{Response, ScrapeResponse, ScrapeStatistics},
     };
 
-    use super::request_parse_error_response;
+    use crate::admission::request_parse_error_response;
     use crate::config::Config;
 
     use super::{

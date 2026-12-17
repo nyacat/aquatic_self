@@ -50,6 +50,7 @@ pub(super) struct SocketWorkerState {
     request_senders: Rc<Senders<ChannelRequest>>,
     registry: PendingResponseRegistry,
     static_index: Arc<StaticIndexArcSwap>,
+    admission: Arc<crate::admission::Admission>,
     #[cfg(any(test, feature = "metrics"))]
     worker_label: Arc<str>,
     response_consumer_id: ConsumerId,
@@ -190,6 +191,7 @@ pub async fn run_socket_worker(
         request_senders,
         registry,
         static_index: state.static_index.clone(),
+        admission: state.admission.clone(),
         #[cfg(any(test, feature = "metrics"))]
         worker_label: Arc::from(worker_index.to_string()),
         response_consumer_id,
@@ -512,6 +514,7 @@ mod tests {
                 request_senders: Rc::new(request_senders),
                 registry: PendingResponseRegistry::default(),
                 static_index: Arc::new(ArcSwap::from_pointee(StaticIndex::from_bytes(b""))),
+                admission: Arc::new(crate::admission::Admission::new(&Config::default()).unwrap()),
                 worker_label: Arc::from(worker_index.to_string()),
                 response_consumer_id,
             };

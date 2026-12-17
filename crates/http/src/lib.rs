@@ -15,6 +15,7 @@ use std::{
 
 use crate::config::Config;
 
+mod admission;
 mod common;
 pub mod config;
 mod workers;
@@ -28,6 +29,7 @@ pub fn run(config: Config) -> ::anyhow::Result<()> {
     config.validate()?;
     let mut signals = Signals::new([SIGUSR1])?;
     let state = State {
+        admission: Arc::new(admission::Admission::new(&config)?),
         static_index: Arc::new(ArcSwap::from_pointee(
             common::initial_static_index(&config.static_index).context("load static index")?,
         )),

@@ -41,6 +41,7 @@ pub enum HttpRequest<'a> {
 /// Outcome of parsing a single request from the front of `buffer`.
 pub struct ParsedRequest<'a> {
     pub request: HttpRequest<'a>,
+    pub user_agent: Option<&'a [u8]>,
     pub keep_alive: bool,
     pub method: HttpMethod,
     /// Number of bytes consumed from `buffer`. Any bytes after this belong to
@@ -85,6 +86,7 @@ pub fn parse_request<'a>(
     // can safely hand the remaining bytes to the next iteration.
     let mut length_seen = false;
     let mut keep_alive = config.network.keep_alive && http.version == Some(1);
+    let mut user_agent = None;
     for header in http.headers.iter() {
         if header.name.eq_ignore_ascii_case("Content-Length") {
             let value = header.value.trim_ascii();
@@ -102,6 +104,13 @@ pub fn parse_request<'a>(
             {
                 keep_alive = false;
             }
+        } else if header.name.eq_ignore_ascii_case("User-Agent") {
+            // Treat ambiguous duplicate user agents as a missing identity.
+            user_agent = Some(if user_agent.is_some() {
+                &b""[..]
+            } else {
+                header.value.trim_ascii()
+            });
         }
     }
     let opt_peer_ip = if config.network.runs_behind_reverse_proxy && tracker {
@@ -119,6 +128,7 @@ pub fn parse_request<'a>(
     Ok(ParsedRequest {
         request,
         method,
+        user_agent,
         consumed,
         opt_peer_ip,
         keep_alive,

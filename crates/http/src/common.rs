@@ -135,6 +135,7 @@ pub fn update_static_index(
 
 #[derive(Clone)]
 pub struct State {
+    pub admission: Arc<crate::admission::Admission>,
     pub access_list: Arc<AccessListArcSwap>,
     pub static_index: Arc<StaticIndexArcSwap>,
 }
