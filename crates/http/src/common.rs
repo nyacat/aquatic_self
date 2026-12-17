@@ -14,14 +14,12 @@ use aquatic_http_protocol::{
 };
 use slotmap::new_key_type;
 
-#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
-pub struct RequestId(pub u64);
-
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct ConsumerId(pub usize);
 
 new_key_type! {
     pub struct ConnectionId;
+    pub struct RequestId;
 }
 
 #[derive(Debug)]

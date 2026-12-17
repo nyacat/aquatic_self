@@ -2,11 +2,12 @@ mod connection;
 mod request;
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::os::unix::prelude::{FromRawFd, IntoRawFd};
 use std::rc::Rc;
 use std::sync::Arc;
+use std::task::{Poll, Waker};
 use std::time::Duration;
 
 use anyhow::Context;
@@ -20,7 +21,7 @@ use arc_swap::{ArcSwap, ArcSwapAny};
 use futures_lite::future::race;
 use futures_lite::StreamExt;
 use glommio::channels::channel_mesh::{MeshBuilder, Partial, Receivers, Role, Senders};
-use glommio::channels::local_channel::{new_bounded, new_unbounded, LocalReceiver, LocalSender};
+use glommio::channels::local_channel::{new_bounded, LocalReceiver, LocalSender};
 use glommio::net::{TcpListener, TcpStream};
 use glommio::timer::TimerActionRepeat;
 use glommio::{enclose, prelude::*};
@@ -35,14 +36,22 @@ struct ConnectionHandle {
     valid_until: Rc<RefCell<ValidUntil>>,
 }
 
-type PendingResponses = Rc<RefCell<HashMap<RequestId, Rc<LocalSender<ChannelResponse>>>>>;
+// One socket executor owns these slots. Announce uses only the inline slot.
+// The queue allocates only if several scrape replies arrive before the next poll.
+#[derive(Default)]
+struct Pending {
+    first: Option<ChannelResponse>,
+    more: VecDeque<ChannelResponse>,
+    waiter: Option<Waker>,
+}
 
 #[derive(Clone)]
 pub(super) struct SocketWorkerState {
     request_senders: Rc<Senders<ChannelRequest>>,
     registry: PendingResponseRegistry,
     static_index: Arc<StaticIndexArcSwap>,
-    worker_index: usize,
+    #[cfg(any(test, feature = "metrics"))]
+    worker_label: Arc<str>,
     response_consumer_id: ConsumerId,
 }
 
@@ -55,60 +64,51 @@ impl SocketWorkerState {
         self.request_senders.as_ref()
     }
 
-    pub(super) fn worker_index(&self) -> usize {
-        self.worker_index
-    }
-
     pub(super) fn response_consumer_id(&self) -> ConsumerId {
         self.response_consumer_id
     }
 }
 
-#[derive(Clone)]
-struct PendingResponseRegistry {
-    senders: PendingResponses,
-    next_request_id: Rc<RefCell<u64>>,
-}
+#[derive(Clone, Default)]
+struct PendingResponseRegistry(Rc<RefCell<DenseSlotMap<RequestId, Pending>>>);
 
 impl PendingResponseRegistry {
-    fn new() -> Self {
-        Self {
-            senders: Rc::new(RefCell::new(HashMap::new())),
-            next_request_id: Rc::new(RefCell::new(0)),
-        }
-    }
-
     fn register(&self) -> PendingResponseGuard {
-        let request_id = self.next_request_id();
-        let (sender, receiver) = new_unbounded();
-
-        self.senders
-            .borrow_mut()
-            .insert(request_id, Rc::new(sender));
-
+        let request_id = self.0.borrow_mut().insert(Pending::default());
         PendingResponseGuard {
             request_id,
-            receiver,
-            pending_responses: self.senders.clone(),
+            registry: self.clone(),
         }
     }
 
-    fn sender(&self, request_id: RequestId) -> Option<Rc<LocalSender<ChannelResponse>>> {
-        self.senders.borrow().get(&request_id).cloned()
-    }
-
-    fn next_request_id(&self) -> RequestId {
-        let mut next = self.next_request_id.borrow_mut();
-        let request_id = RequestId(*next);
-        *next = next.wrapping_add(1);
-        request_id
+    fn deliver(&self, response: ChannelResponse) -> bool {
+        let id = match &response {
+            ChannelResponse::Announce { request_id, .. }
+            | ChannelResponse::Scrape { request_id, .. } => *request_id,
+        };
+        let waiter = {
+            let mut slots = self.0.borrow_mut();
+            // A timed-out request's generation no longer matches a reused slot.
+            let Some(slot) = slots.get_mut(id) else {
+                return false;
+            };
+            if slot.first.is_none() {
+                slot.first = Some(response);
+            } else {
+                slot.more.push_back(response);
+            }
+            slot.waiter.take()
+        };
+        if let Some(waker) = waiter {
+            waker.wake();
+        }
+        true
     }
 }
 
 pub(super) struct PendingResponseGuard {
     request_id: RequestId,
-    receiver: LocalReceiver<ChannelResponse>,
-    pending_responses: PendingResponses,
+    registry: PendingResponseRegistry,
 }
 
 impl PendingResponseGuard {
@@ -116,18 +116,26 @@ impl PendingResponseGuard {
         self.request_id
     }
 
-    pub(super) async fn recv(&self) -> Option<ChannelResponse> {
-        self.receiver.recv().await
-    }
-
-    pub(super) fn unregister(&self) {
-        self.pending_responses.borrow_mut().remove(&self.request_id);
+    pub(super) async fn recv(&self) -> ChannelResponse {
+        std::future::poll_fn(|cx| {
+            // This guard is the sole owner of slot removal and is borrowed while polling.
+            let mut slots = self.registry.0.borrow_mut();
+            let slot = &mut slots[self.request_id];
+            if let Some(response) = slot.first.take() {
+                slot.first = slot.more.pop_front();
+                Poll::Ready(response)
+            } else {
+                slot.waiter = Some(cx.waker().clone());
+                Poll::Pending
+            }
+        })
+        .await
     }
 }
 
 impl Drop for PendingResponseGuard {
     fn drop(&mut self) {
-        self.pending_responses.borrow_mut().remove(&self.request_id);
+        self.registry.0.borrow_mut().remove(self.request_id);
     }
 }
 
@@ -142,6 +150,8 @@ pub async fn run_socket_worker(
     server_start_instant: ServerStartInstant,
     worker_index: usize,
 ) -> anyhow::Result<()> {
+    #[cfg(not(any(test, feature = "metrics")))]
+    let _ = worker_index;
     let config = Rc::new(config);
 
     let mut tcp_listeners = Vec::with_capacity(2);
@@ -171,16 +181,17 @@ pub async fn run_socket_worker(
     let response_consumer_id = ConsumerId(
         response_receivers
             .consumer_id()
-            .ok_or(anyhow::anyhow!("response mesh did not assign consumer id"))?,
+            .context("response mesh did not assign consumer id")?,
     );
 
-    let registry = PendingResponseRegistry::new();
+    let registry = PendingResponseRegistry::default();
     let response_pumps = spawn_response_pumps(registry.clone(), response_receivers);
     let socket_worker_state = SocketWorkerState {
         request_senders,
         registry,
         static_index: state.static_index.clone(),
-        worker_index,
+        #[cfg(any(test, feature = "metrics"))]
+        worker_label: Arc::from(worker_index.to_string()),
         response_consumer_id,
     };
 
@@ -233,20 +244,8 @@ fn spawn_response_pumps(
 
             spawn_local(async move {
                 while let Some(response) = receiver.next().await {
-                    let request_id = match &response {
-                        ChannelResponse::Announce { request_id, .. }
-                        | ChannelResponse::Scrape { request_id, .. } => *request_id,
-                    };
-
-                    if let Some(sender) = registry.sender(request_id) {
-                        if sender.try_send(response).is_err() {
-                            ::log::debug!(
-                                "dropped response for closed pending request {:?}",
-                                request_id
-                            );
-                        }
-                    } else {
-                        ::log::debug!("dropped late response for request {:?}", request_id);
+                    if !registry.deliver(response) {
+                        ::log::debug!("dropped late swarm response");
                     }
                 }
             })
@@ -325,7 +324,7 @@ impl ListenerState {
         #[cfg(feature = "metrics")]
         let active_connections_gauge = ::metrics::gauge!(
             "aquatic_active_connections",
-            "worker_index" => self.socket_worker_state.worker_index().to_string(),
+            "worker_index" => self.socket_worker_state.worker_label.clone(),
         );
 
         #[cfg(feature = "metrics")]
@@ -358,7 +357,6 @@ impl ListenerState {
             Ok(()) => (),
             Err(
                 err @ (ConnectionError::ResponseBufferWrite(_)
-                | ConnectionError::ResponseBufferFull
                 | ConnectionError::ResponseReceiverClosed
                 | ConnectionError::InternalResponseTimeout
                 | ConnectionError::UnexpectedInternalResponse),
@@ -379,75 +377,6 @@ impl ListenerState {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn pending_response_guard_unregisters_on_drop() {
-        let registry = PendingResponseRegistry::new();
-        let guard = registry.register();
-        let request_id = guard.request_id();
-
-        assert!(registry.sender(request_id).is_some());
-
-        drop(guard);
-
-        assert!(registry.sender(request_id).is_none());
-    }
-
-    #[test]
-    fn request_ids_increment_per_socket_worker() {
-        let registry = PendingResponseRegistry::new();
-
-        assert_eq!(registry.next_request_id(), RequestId(0));
-        assert_eq!(registry.next_request_id(), RequestId(1));
-    }
-
-    #[test]
-    fn socket_worker_state_keeps_response_consumer_id_separate() {
-        let request_mesh_builder = MeshBuilder::<ChannelRequest, Partial>::partial(2, 1);
-        let response_mesh_builder = MeshBuilder::<ChannelResponse, Partial>::partial(2, 1);
-
-        let socket = LocalExecutorBuilder::default().spawn(enclose!((
-            request_mesh_builder,
-            response_mesh_builder
-        ) move || async move {
-            let (request_senders, _) = request_mesh_builder
-                .join(Role::Producer)
-                .await
-                .unwrap();
-            let (_, response_receivers) = response_mesh_builder
-                .join(Role::Consumer)
-                .await
-                .unwrap();
-            let response_consumer_id = ConsumerId(response_receivers.consumer_id().unwrap());
-            let worker_index = response_consumer_id.0 + 1;
-            let state = SocketWorkerState {
-                request_senders: Rc::new(request_senders),
-                registry: PendingResponseRegistry::new(),
-                static_index: Arc::new(ArcSwap::from_pointee(StaticIndex::from_bytes(b""))),
-                worker_index,
-                response_consumer_id,
-            };
-
-            assert_eq!(state.worker_index(), worker_index);
-            assert_eq!(state.response_consumer_id(), response_consumer_id);
-        }));
-
-        let swarm = LocalExecutorBuilder::default().spawn(enclose!((
-            request_mesh_builder,
-            response_mesh_builder
-        ) move || async move {
-            let _ = request_mesh_builder.join(Role::Consumer).await.unwrap();
-            let _ = response_mesh_builder.join(Role::Producer).await.unwrap();
-        }));
-
-        socket.unwrap().join().unwrap();
-        swarm.unwrap().join().unwrap();
-    }
-}
-
 async fn clean_connections(
     config: Rc<Config>,
     connection_slab: Rc<RefCell<DenseSlotMap<ConnectionId, ConnectionHandle>>>,
@@ -464,7 +393,7 @@ async fn clean_connections(
             }
         });
     } else {
-        ::log::warn!("clock monotonicity failure, could not clean torrents and peers");
+        ::log::warn!("clock monotonicity failure, could not clean connections");
     }
 
     Some(Duration::from_secs(
@@ -516,5 +445,90 @@ fn peer_addr_to_ip_version_str(addr: &CanonicalSocketAddr) -> &'static str {
         "4"
     } else {
         "6"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pending_response_guard_unregisters_on_drop() {
+        let registry = PendingResponseRegistry::default();
+        let guard = registry.register();
+        let request_id = guard.request_id();
+
+        assert!(registry.0.borrow().contains_key(request_id));
+
+        drop(guard);
+
+        assert!(!registry.0.borrow().contains_key(request_id));
+    }
+
+    #[test]
+    fn slot_reuse_drops_late_replies_and_preserves_early_replies() {
+        let registry = PendingResponseRegistry::default();
+        let expired = registry.register().request_id();
+        let current = registry.register();
+        let reply = |request_id| ChannelResponse::Scrape {
+            request_id,
+            response: aquatic_http_protocol::response::ScrapeResponse {
+                files: Default::default(),
+            },
+        };
+        assert_ne!(expired, current.request_id());
+        assert!(!registry.deliver(reply(expired)));
+        for _ in 0..3 {
+            assert!(registry.deliver(reply(current.request_id())));
+        }
+        for _ in 0..3 {
+            assert!(matches!(
+                futures_lite::future::block_on(current.recv()),
+                ChannelResponse::Scrape { .. }
+            ));
+        }
+    }
+
+    #[test]
+    fn socket_worker_state_keeps_response_consumer_id_separate() {
+        let request_mesh_builder = MeshBuilder::<ChannelRequest, Partial>::partial(2, 1);
+        let response_mesh_builder = MeshBuilder::<ChannelResponse, Partial>::partial(2, 1);
+
+        let socket = LocalExecutorBuilder::default().spawn(enclose!((
+            request_mesh_builder,
+            response_mesh_builder
+        ) move || async move {
+            let (request_senders, _) = request_mesh_builder
+                .join(Role::Producer)
+                .await
+                .unwrap();
+            let (_, response_receivers) = response_mesh_builder
+                .join(Role::Consumer)
+                .await
+                .unwrap();
+            let response_consumer_id = ConsumerId(response_receivers.consumer_id().unwrap());
+            let worker_index = response_consumer_id.0 + 1;
+            let state = SocketWorkerState {
+                request_senders: Rc::new(request_senders),
+                registry: PendingResponseRegistry::default(),
+                static_index: Arc::new(ArcSwap::from_pointee(StaticIndex::from_bytes(b""))),
+                worker_label: Arc::from(worker_index.to_string()),
+                response_consumer_id,
+            };
+
+            assert_eq!(&*state.worker_label, worker_index.to_string());
+            assert_eq!(state.response_consumer_id(), response_consumer_id);
+        }));
+
+        let swarm = LocalExecutorBuilder::default().spawn(enclose!((
+            request_mesh_builder,
+            response_mesh_builder
+        ) move || async move {
+            let _ = request_mesh_builder.join(Role::Consumer).await.unwrap();
+            let _ = response_mesh_builder.join(Role::Producer).await.unwrap();
+        }));
+
+        socket.unwrap().join().unwrap();
+        swarm.unwrap().join().unwrap();
     }
 }

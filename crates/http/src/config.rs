@@ -1,11 +1,14 @@
 use std::{
-    net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6},
+    net::{Ipv4Addr, Ipv6Addr, SocketAddrV4, SocketAddrV6},
     path::PathBuf,
 };
 
+use anyhow::ensure;
 use aquatic_common::{access_list::AccessListConfig, privileges::PrivilegeConfig};
 use aquatic_toml_config::TomlConfig;
 use serde::{Deserialize, Serialize};
+#[cfg(feature = "metrics")]
+use std::net::SocketAddr;
 
 use aquatic_common::cli::LogLevel;
 
@@ -20,13 +23,13 @@ pub enum ReverseProxyPeerIpHeaderFormat {
 #[derive(Clone, Debug, PartialEq, TomlConfig, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
-    /// Number of socket worker. One per physical core is recommended.
+    /// Number of socket workers. Leave CPU capacity for swarm workers.
     ///
     /// Socket workers receive requests from the socket, parse them and send
     /// them on to the swarm workers. They then receive responses from the
     /// swarm workers, encode them and send them back over the socket.
     pub socket_workers: usize,
-    /// Number of swarm workers. One is enough in almost all cases
+    /// Number of swarm workers (1 to 256). Start with one and measure.
     ///
     /// Swarm workers receive a number of requests from socket workers,
     /// generate responses and send them back to the socket workers.
@@ -64,6 +67,56 @@ impl Default for Config {
             #[cfg(feature = "metrics")]
             metrics: Default::default(),
         }
+    }
+}
+
+impl Config {
+    pub(crate) fn validate(&self) -> anyhow::Result<()> {
+        let network = &self.network;
+        ensure!(network.use_ipv4 || network.use_ipv6, "Enable IPv4 or IPv6");
+        ensure!(
+            self.socket_workers > 0 && (1..=256).contains(&self.swarm_workers),
+            "socket_workers must be positive and swarm_workers must be 1..=256"
+        );
+        ensure!(network.tcp_backlog > 0, "tcp_backlog must be positive");
+        ensure!(
+            network.request_read_timeout_ms > 0
+                && network.keep_alive_idle_timeout_ms > 0
+                && network.internal_response_timeout_ms > 0,
+            "Network timeouts must be positive"
+        );
+        ensure!(
+            self.cleaning.torrent_cleaning_interval > 0
+                && self.cleaning.connection_cleaning_interval > 0
+                && self.cleaning.max_connection_idle > 0
+                && self.cleaning.max_peer_age > 0,
+            "Cleaning intervals and lifetimes must be positive"
+        );
+        ensure!(
+            self.protocol.peer_announce_interval > 0,
+            "peer_announce_interval must be positive"
+        );
+        #[cfg(feature = "metrics")]
+        ensure!(
+            self.metrics.torrent_count_update_interval > 0,
+            "torrent_count_update_interval must be positive"
+        );
+        if network.runs_behind_reverse_proxy {
+            for name in network
+                .reverse_proxy_ip_header_name
+                .split(',')
+                .map(str::trim)
+            {
+                ensure!(
+                    !name.is_empty()
+                        && name
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'),
+                    "Invalid reverse_proxy_ip_header_name"
+                );
+            }
+        }
+        Ok(())
     }
 }
 
@@ -122,15 +175,17 @@ pub struct NetworkConfig {
     /// result in emitting of an info-level log message. Updates only affect
     /// new connections.
     pub enable_tls: bool,
-    /// Path to TLS certificate (DER-encoded X.509)
+    /// Path to TLS certificate (PEM-encoded X.509 certificate chain)
     pub tls_certificate_path: PathBuf,
-    /// Path to TLS private key (DER-encoded ASN.1 in PKCS#8 or PKCS#1 format)
+    /// Path to TLS private key (unencrypted PKCS#8 PEM)
     pub tls_private_key_path: PathBuf,
     /// Keep connections alive after sending a response
     pub keep_alive: bool,
-    /// Maximum milliseconds to wait for one complete HTTP request header
+    /// Maximum milliseconds of silence between requests on a reused connection.
+    pub keep_alive_idle_timeout_ms: u64,
+    /// Maximum milliseconds to finish TLS negotiation or one HTTP request header
     pub request_read_timeout_ms: u64,
-    /// Maximum milliseconds to wait for an internal swarm worker response
+    /// Deadline in milliseconds for all swarm sends and responses for a request
     pub internal_response_timeout_ms: u64,
     /// Does tracker run behind reverse proxy?
     ///
@@ -175,6 +230,7 @@ impl Default for NetworkConfig {
             tls_private_key_path: "".into(),
             tcp_backlog: 1024,
             keep_alive: true,
+            keep_alive_idle_timeout_ms: 10_000,
             request_read_timeout_ms: 10_000,
             internal_response_timeout_ms: 10_000,
             runs_behind_reverse_proxy: false,
@@ -188,7 +244,7 @@ impl Default for NetworkConfig {
 #[derive(Clone, Debug, PartialEq, TomlConfig, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ProtocolConfig {
-    /// Maximum number of torrents to accept in scrape request
+    /// Maximum number of torrents per whole scrape request before partitioning
     pub max_scrape_torrents: usize,
     /// Maximum number of requested peers to accept in announce request
     pub max_peers: usize,
@@ -258,4 +314,26 @@ mod tests {
     use super::Config;
 
     ::aquatic_toml_config::gen_serialize_deserialize_test!(Config);
+
+    #[test]
+    fn reject_invalid_configuration_before_starting_workers() {
+        for mutate in [
+            |cfg: &mut Config| cfg.socket_workers = 0,
+            |cfg: &mut Config| cfg.swarm_workers = 0,
+            |cfg: &mut Config| cfg.swarm_workers = 257,
+            |cfg: &mut Config| cfg.network.request_read_timeout_ms = 0,
+            |cfg: &mut Config| cfg.network.keep_alive_idle_timeout_ms = 0,
+            |cfg: &mut Config| cfg.network.internal_response_timeout_ms = 0,
+            |cfg: &mut Config| cfg.cleaning.torrent_cleaning_interval = 0,
+            |cfg: &mut Config| cfg.cleaning.connection_cleaning_interval = 0,
+            |cfg: &mut Config| {
+                cfg.network.runs_behind_reverse_proxy = true;
+                cfg.network.reverse_proxy_ip_header_name = " , ".into();
+            },
+        ] {
+            let mut cfg = Config::default();
+            mutate(&mut cfg);
+            assert!(cfg.validate().is_err());
+        }
+    }
 }

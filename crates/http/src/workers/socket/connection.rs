@@ -11,9 +11,7 @@ use aquatic_common::rustls_config::RustlsConfig;
 use aquatic_common::{CanonicalSocketAddr, ServerStartInstant};
 use aquatic_http_protocol::common::InfoHash;
 use aquatic_http_protocol::request::{Request, ScrapeRequest};
-use aquatic_http_protocol::response::{
-    FailureResponse, Response, ScrapeResponse, ScrapeStatistics,
-};
+use aquatic_http_protocol::response::{FailureResponse, Response, ScrapeResponse};
 use arc_swap::ArcSwap;
 use futures_lite::future::race;
 use futures_lite::{AsyncReadExt, AsyncWriteExt};
@@ -30,12 +28,11 @@ use super::request::{parse_request, HttpMethod, HttpRequest, RequestParseError};
 use super::{PendingResponseGuard, SocketWorkerState};
 
 const REQUEST_BUFFER_SIZE: usize = 16 * 1024;
-const RESPONSE_BUFFER_SIZE: usize = 4096;
+const INITIAL_REQUEST_SIZE: usize = 1024;
+const RESPONSE_BUFFER_SIZE: usize = 512;
+const MAX_RETAINED_CAPACITY: usize = 4096;
 
 const RESPONSE_HEADER_A: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: ";
-/// Placeholder reserving space for the Content-Length digits, patched in place
-/// once the body length is known (see `write_response_to_buffer`).
-const RESPONSE_HEADER_CONTENT_LENGTH_PADDING: &[u8] = b"        ";
 /// Header-block terminator for a persistent (keep-alive) connection.
 const RESPONSE_HEADER_TAIL: &[u8] = b"\r\n\r\n";
 /// Header-block terminator when the connection will be closed after this
@@ -45,11 +42,15 @@ const RESPONSE_HEADER_TAIL: &[u8] = b"\r\n\r\n";
 const RESPONSE_HEADER_TAIL_CONNECTION_CLOSE: &[u8] = b"\r\nConnection: close\r\n\r\n";
 const STATIC_INDEX_HEADER_A: &[u8] =
     b"HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: ";
-/// Sent verbatim for any request whose method is not GET or HEAD. The tracker
-/// only serves those two methods, so RFC 7231 §6.5.5 requires a 405 with an
-/// `Allow` header advertising the supported set. The connection is closed
-/// afterwards, so it also carries `Connection: close`.
 const METHOD_NOT_ALLOWED_RESPONSE: &[u8] = b"HTTP/1.1 405 Method Not Allowed\r\nAllow: GET, HEAD\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+const TRACKER_METHOD_NOT_ALLOWED: &[u8] = b"HTTP/1.1 405 Method Not Allowed\r\nAllow: GET\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+const NOT_FOUND: &[u8] =
+    b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+const BAD_REQUEST: &[u8] =
+    b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+const TIMEOUT: &[u8] =
+    b"HTTP/1.1 408 Request Timeout\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+const TOO_LARGE: &[u8] = b"HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
 
 #[inline]
 fn response_header_tail(keep_alive: bool) -> &'static [u8] {
@@ -60,9 +61,9 @@ fn response_header_tail(keep_alive: bool) -> &'static [u8] {
     }
 }
 
-struct PendingScrapeResponse {
-    pending_worker_responses: usize,
-    stats: BTreeMap<InfoHash, ScrapeStatistics>,
+enum Incoming {
+    Index(HttpMethod),
+    Tracker(CanonicalSocketAddr, Result<Request, Response>),
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -75,10 +76,8 @@ pub enum ConnectionError {
     RequestBufferFull,
     #[error("request parse error: {0}")]
     RequestParse(anyhow::Error),
-    #[error("method not allowed")]
-    MethodNotAllowed,
-    #[error("response buffer full")]
-    ResponseBufferFull,
+    #[error("rejected HTTP request")]
+    HttpError(&'static [u8]),
     #[error("response buffer write error: {0}")]
     ResponseBufferWrite(::std::io::Error),
     #[error("peer closed")]
@@ -107,29 +106,22 @@ pub(super) async fn run_connection(
 ) -> Result<(), ConnectionError> {
     let access_list_cache = create_access_list_cache(&access_list);
     let static_index_cache = create_static_index_cache(&socket_worker_state.static_index);
-    let request_buffer = Box::new([0u8; REQUEST_BUFFER_SIZE]);
+    let request_buffer = vec![0u8; INITIAL_REQUEST_SIZE];
 
-    let response_buffer = Vec::with_capacity(RESPONSE_BUFFER_SIZE);
+    let response_buffer = Vec::new();
 
     let remote_addr = stream
         .peer_addr()
         .map_err(|err| ConnectionError::NoSocketPeerAddr(err.to_string()))?;
 
-    let opt_peer_addr = if config.network.runs_behind_reverse_proxy {
-        None
-    } else {
-        Some(CanonicalSocketAddr::new(remote_addr))
-    };
-
-    let peer_port = remote_addr.port();
-    let worker_index_string = socket_worker_state.worker_index().to_string();
+    let peer_addr = CanonicalSocketAddr::new(remote_addr);
 
     if let Some(tls_config) = opt_tls_config {
         let tls_acceptor: TlsAcceptor = tls_config.load_full().into();
-        let stream = tls_acceptor
-            .accept(stream)
-            .await
-            .with_context(|| "tls accept")?;
+        let stream = request_read_timeout(config.network.request_read_timeout_ms, async {
+            Ok(tls_acceptor.accept(stream).await.context("tls accept")?)
+        })
+        .await?;
 
         let mut conn = Connection {
             config,
@@ -138,15 +130,14 @@ pub(super) async fn run_connection(
             socket_worker_state,
             valid_until,
             server_start_instant,
-            peer_port,
+            peer_addr,
             request_buffer,
             request_buffer_position: 0,
             response_buffer,
             stream,
-            worker_index_string,
         };
 
-        conn.run(opt_peer_addr).await
+        conn.run().await
     } else {
         let mut conn = Connection {
             config,
@@ -155,15 +146,14 @@ pub(super) async fn run_connection(
             socket_worker_state,
             valid_until,
             server_start_instant,
-            peer_port,
+            peer_addr,
             request_buffer,
             request_buffer_position: 0,
             response_buffer,
             stream,
-            worker_index_string,
         };
 
-        conn.run(opt_peer_addr).await
+        conn.run().await
     }
 }
 
@@ -174,84 +164,105 @@ struct Connection<S> {
     socket_worker_state: SocketWorkerState,
     valid_until: Rc<RefCell<ValidUntil>>,
     server_start_instant: ServerStartInstant,
-    peer_port: u16,
-    request_buffer: Box<[u8; REQUEST_BUFFER_SIZE]>,
+    peer_addr: CanonicalSocketAddr,
+    request_buffer: Vec<u8>,
     request_buffer_position: usize,
     response_buffer: Vec<u8>,
     stream: S,
-    worker_index_string: String,
 }
 
 impl<S> Connection<S>
 where
     S: futures::AsyncRead + futures::AsyncWrite + Unpin + 'static,
 {
-    async fn run(
-        &mut self,
-        // Set unless running behind reverse proxy
-        opt_stable_peer_addr: Option<CanonicalSocketAddr>,
-    ) -> Result<(), ConnectionError> {
-        let keep_alive = self.config.network.keep_alive;
-
+    async fn run(&mut self) -> Result<(), ConnectionError> {
         loop {
-            let read_timeout_ms = self.config.network.request_read_timeout_ms;
-            let (request, method, opt_peer_addr) =
-                match request_read_timeout(read_timeout_ms, self.read_request()).await {
-                    Ok(request) => request,
-                    // Method rejection has its own status line, so it is handled
-                    // before the generic bencoded failure responses.
-                    Err(ConnectionError::MethodNotAllowed) => {
-                        self.write_method_not_allowed_response().await?;
-
-                        break;
-                    }
-                    Err(err) => match request_read_error_response(err) {
-                        Ok(response) => {
-                            // The request framing is broken, so the connection
-                            // is always closed after this error response,
-                            // regardless of the keep_alive setting.
-                            self.write_response(&response, None, false, false).await?;
-
-                            break;
-                        }
-                        Err(err) => return Err(err),
-                    },
-                };
-
-            // A HEAD response carries identical headers to GET but no body.
-            let head = matches!(method, HttpMethod::Head);
-
-            match request {
-                HttpRequest::Tracker(request) => {
-                    let peer_addr = opt_stable_peer_addr
-                        .or(opt_peer_addr)
-                        .ok_or(anyhow::anyhow!("Could not extract peer addr"))?;
-
-                    let response = self.handle_request(request, peer_addr).await?;
-
-                    self.write_response(&response, Some(peer_addr), keep_alive, head)
-                        .await?;
+            let timeout = self.config.network.request_read_timeout_ms;
+            let (incoming, keep_alive) = match request_read_timeout(timeout, self.read_request())
+                .await
+            {
+                Ok(message) => message,
+                Err(ConnectionError::RequestReadTimeout) if self.request_buffer_position == 0 => {
+                    break
                 }
-                HttpRequest::StaticIndex => {
-                    self.write_static_index_response(keep_alive, head).await?;
+                Err(err) => {
+                    // Never send a body on a partially parsed HEAD, or reuse a connection
+                    // whose message boundary was not established.
+                    let bytes = match err {
+                        ConnectionError::HttpError(bytes) => bytes,
+                        ConnectionError::RequestReadTimeout => TIMEOUT,
+                        ConnectionError::RequestBufferFull => TOO_LARGE,
+                        ConnectionError::RequestParse(_) => BAD_REQUEST,
+                        other => return Err(other),
+                    };
+                    write_response_bytes_to_stream(
+                        &mut self.stream,
+                        bytes,
+                        self.config.network.enable_tls,
+                    )
+                    .await?;
+                    break;
                 }
+            };
+            if let Some(expiry) = ValidUntil::new(
+                self.server_start_instant,
+                self.config.cleaning.max_connection_idle,
+            ) {
+                *self.valid_until.borrow_mut() = expiry;
             }
 
+            match incoming {
+                Incoming::Index(method) => {
+                    self.write_static_index_response(keep_alive, method == HttpMethod::Head)
+                        .await?
+                }
+                Incoming::Tracker(peer_addr, request) => {
+                    let response = match request {
+                        Err(failure) => failure,
+                        Ok(request) => {
+                            let deadline = self.config.network.internal_response_timeout_ms;
+                            match dispatch_timeout(deadline, self.dispatch(request, peer_addr))
+                                .await
+                            {
+                                Ok(response) => response,
+                                Err(
+                                    ConnectionError::InternalResponseTimeout
+                                    | ConnectionError::ResponseReceiverClosed,
+                                ) => internal_error_response(),
+                                Err(err) => return Err(err),
+                            }
+                        }
+                    };
+                    self.write_response(&response, peer_addr, keep_alive)
+                        .await?;
+                }
+            }
             if !keep_alive {
                 break;
             }
+            if self.request_buffer_position == 0
+                && self.request_buffer.len() > MAX_RETAINED_CAPACITY
+            {
+                self.request_buffer = vec![0; INITIAL_REQUEST_SIZE];
+            }
+            if self.response_buffer.capacity() > MAX_RETAINED_CAPACITY {
+                self.response_buffer = Vec::new();
+            }
+            // Waiting for the next message is independent of the time allowed
+            // to finish its headers. A pipelined message is already in progress.
+            if self.request_buffer_position == 0 {
+                let idle = self.config.network.keep_alive_idle_timeout_ms;
+                match request_read_timeout(idle, self.read_more()).await {
+                    Ok(()) => (),
+                    Err(ConnectionError::RequestReadTimeout) => break,
+                    Err(err) => return Err(err),
+                }
+            }
         }
-
         Ok(())
     }
 
-    async fn read_request(
-        &mut self,
-    ) -> Result<(HttpRequest, HttpMethod, Option<CanonicalSocketAddr>), ConnectionError> {
-        // Note: request_buffer_position is NOT reset here. On a keep-alive
-        // connection it may already hold the bytes of a pipelined request that
-        // arrived together with the previous one (see the buffer shift below),
-        // so we attempt to parse what is buffered before reading more.
+    async fn read_request(&mut self) -> Result<(Incoming, bool), ConnectionError> {
         loop {
             if self.request_buffer_position != 0 {
                 match parse_request(
@@ -259,196 +270,183 @@ where
                     &self.request_buffer[..self.request_buffer_position],
                 ) {
                     Ok(parsed) => {
-                        let opt_peer_addr = if self.config.network.runs_behind_reverse_proxy
-                            && matches!(parsed.request, HttpRequest::Tracker(_))
-                        {
-                            let peer_ip = parsed.opt_peer_ip.expect(
-                                "logic error: peer ip must have been extracted at this point",
-                            );
-
-                            Some(CanonicalSocketAddr::new(SocketAddr::new(
-                                peer_ip,
-                                self.peer_port,
-                            )))
-                        } else {
-                            None
+                        let incoming = match parsed.request {
+                            HttpRequest::StaticIndex => Incoming::Index(parsed.method),
+                            HttpRequest::Tracker(path) => {
+                                let peer = match parsed.opt_peer_ip {
+                                    Some(ip) => CanonicalSocketAddr::new(SocketAddr::new(
+                                        ip,
+                                        self.peer_addr.get().port(),
+                                    )),
+                                    None => self.peer_addr,
+                                };
+                                let request = Request::parse_http_get_path(path)
+                                    .map_err(request_parse_error_response);
+                                Incoming::Tracker(peer, request)
+                            }
                         };
-
-                        // Retain any trailing bytes (a pipelined next request)
-                        // at the front of the buffer for the following call.
-                        self.request_buffer
-                            .copy_within(parsed.consumed..self.request_buffer_position, 0);
-                        self.request_buffer_position -= parsed.consumed;
-
-                        return Ok((parsed.request, parsed.method, opt_peer_addr));
+                        let consumed = parsed.consumed;
+                        let keep_alive = parsed.keep_alive;
+                        if keep_alive && consumed < self.request_buffer_position {
+                            self.request_buffer
+                                .copy_within(consumed..self.request_buffer_position, 0);
+                        }
+                        self.request_buffer_position -= consumed;
+                        return Ok((incoming, keep_alive));
                     }
                     Err(RequestParseError::MoreDataNeeded) => {}
+                    Err(RequestParseError::TooManyHeaders) => {
+                        return Err(ConnectionError::RequestBufferFull)
+                    }
                     Err(RequestParseError::MethodNotAllowed) => {
-                        return Err(ConnectionError::MethodNotAllowed);
+                        return Err(ConnectionError::HttpError(METHOD_NOT_ALLOWED_RESPONSE))
+                    }
+                    Err(RequestParseError::TrackerMethodNotAllowed) => {
+                        return Err(ConnectionError::HttpError(TRACKER_METHOD_NOT_ALLOWED))
+                    }
+                    Err(RequestParseError::NotFound) => {
+                        return Err(ConnectionError::HttpError(NOT_FOUND))
+                    }
+                    Err(RequestParseError::BadFraming) => {
+                        return Err(ConnectionError::HttpError(BAD_REQUEST))
                     }
                     Err(RequestParseError::RequiredPeerIpHeaderMissing(err)) => {
-                        return Err(required_peer_ip_header_missing_error(err));
+                        return Err(required_peer_ip_header_missing_error(err))
                     }
                     Err(RequestParseError::InvalidRequest(err)) => {
-                        return Err(ConnectionError::RequestParse(err));
+                        return Err(ConnectionError::RequestParse(err))
                     }
                 }
             }
-
             if self.request_buffer_position == self.request_buffer.len() {
-                return Err(ConnectionError::RequestBufferFull);
+                if self.request_buffer.len() >= REQUEST_BUFFER_SIZE {
+                    return Err(ConnectionError::RequestBufferFull);
+                }
+                self.request_buffer
+                    .resize((self.request_buffer.len() * 2).min(REQUEST_BUFFER_SIZE), 0);
             }
-
-            let bytes_read = self
-                .stream
-                .read(&mut self.request_buffer[self.request_buffer_position..])
-                .await
-                .with_context(|| "read")?;
-
-            if bytes_read == 0 {
-                return Err(ConnectionError::PeerClosed);
-            }
-
-            self.request_buffer_position += bytes_read;
+            self.read_more().await?;
         }
     }
 
-    /// Take a request and:
-    /// - Update connection ValidUntil
-    /// - Return error response if request is not allowed
-    /// - If it is an announce request, send it to swarm workers an await a
-    ///   response
-    /// - If it is a scrape requests, split it up, pass on the parts to
-    ///   relevant swarm workers and await a response
-    async fn handle_request(
+    async fn read_more(&mut self) -> Result<(), ConnectionError> {
+        let bytes_read = self
+            .stream
+            .read(&mut self.request_buffer[self.request_buffer_position..])
+            .await
+            .context("read")?;
+        if bytes_read == 0 {
+            return Err(ConnectionError::PeerClosed);
+        }
+        self.request_buffer_position += bytes_read;
+        Ok(())
+    }
+
+    // A single timeout surrounds registration, all sends (including backpressure)
+    // and the entire receive loop. Dropping the future unregisters the request.
+    async fn dispatch(
         &mut self,
         request: Request,
         peer_addr: CanonicalSocketAddr,
     ) -> Result<Response, ConnectionError> {
-        if let Some(valid_until) = ValidUntil::new(
-            self.server_start_instant,
-            self.config.cleaning.max_connection_idle,
-        ) {
-            *self.valid_until.borrow_mut() = valid_until;
-        } else {
-            ::log::warn!("Could not update connection ValidUntil due to monotonicity error. Connection may be cleaned earlier than it should be.");
-        }
-
+        #[cfg(feature = "metrics")]
+        ::metrics::counter!("aquatic_requests_total",
+            "type" => if matches!(request, Request::Announce(_)) { "announce" } else { "scrape" },
+            "ip_version" => peer_addr_to_ip_version_str(&peer_addr),
+            "worker_index" => self.socket_worker_state.worker_label.clone(),
+        )
+        .increment(1);
+        let response_consumer_id = self.socket_worker_state.response_consumer_id();
         match request {
             Request::Announce(request) => {
-                #[cfg(feature = "metrics")]
-                ::metrics::counter!(
-                    "aquatic_requests_total",
-                    "type" => "announce",
-                    "ip_version" => peer_addr_to_ip_version_str(&peer_addr),
-                    "worker_index" => self.worker_index_string.clone(),
-                )
-                .increment(1);
-
-                let info_hash = request.info_hash;
-
-                if self.info_hash_allowed(&info_hash) {
-                    let pending_response = self.socket_worker_state.register_pending_response();
-                    let request_id = pending_response.request_id();
-
-                    let request = ChannelRequest::Announce {
-                        request_id,
-                        response_consumer_id: self.socket_worker_state.response_consumer_id(),
-                        request,
-                        peer_addr,
-                    };
-
-                    let consumer_index = calculate_request_consumer_index(&self.config, info_hash);
-
-                    if self
-                        .socket_worker_state
-                        .request_senders()
-                        .send_to(consumer_index, request)
-                        .await
-                        .is_err()
-                    {
-                        pending_response.unregister();
-                        return Ok(internal_error_response());
-                    }
-
-                    match self.wait_for_announce_response(&pending_response).await {
-                        Ok(response) => Ok(Response::Announce(response)),
-                        Err(ConnectionError::InternalResponseTimeout) => {
-                            Ok(internal_error_response())
-                        }
-                        Err(ConnectionError::ResponseReceiverClosed) => {
-                            Ok(internal_error_response())
-                        }
-                        Err(err) => Err(err),
-                    }
-                } else {
-                    let response = Response::Failure(FailureResponse {
-                        failure_reason: "Info hash not allowed".into(),
-                    });
-
-                    Ok(response)
+                if !self.info_hash_allowed(&request.info_hash) {
+                    return Ok(Response::Failure(FailureResponse::new(
+                        "Info hash not allowed",
+                    )));
+                }
+                let worker = calculate_request_consumer_index(&self.config, request.info_hash);
+                let pending = self.socket_worker_state.register_pending_response();
+                self.socket_worker_state
+                    .request_senders()
+                    .send_to(
+                        worker,
+                        ChannelRequest::Announce {
+                            request_id: pending.request_id(),
+                            response_consumer_id,
+                            request,
+                            peer_addr,
+                        },
+                    )
+                    .await
+                    .map_err(|_| ConnectionError::ResponseReceiverClosed)?;
+                match pending.recv().await {
+                    ChannelResponse::Announce { response, .. } => Ok(Response::Announce(response)),
+                    _ => Err(ConnectionError::UnexpectedInternalResponse),
                 }
             }
-            Request::Scrape(ScrapeRequest { info_hashes }) => {
-                #[cfg(feature = "metrics")]
-                ::metrics::counter!(
-                    "aquatic_requests_total",
-                    "type" => "scrape",
-                    "ip_version" => peer_addr_to_ip_version_str(&peer_addr),
-                    "worker_index" => self.worker_index_string.clone(),
-                )
-                .increment(1);
-
-                let mut info_hashes_by_worker: BTreeMap<usize, Vec<InfoHash>> = BTreeMap::new();
-
-                for info_hash in info_hashes.into_iter() {
-                    let info_hashes = info_hashes_by_worker
-                        .entry(calculate_request_consumer_index(&self.config, info_hash))
-                        .or_default();
-
-                    info_hashes.push(info_hash);
+            Request::Scrape(ScrapeRequest { mut info_hashes }) => {
+                info_hashes.truncate(self.config.protocol.max_scrape_torrents);
+                info_hashes.retain(|hash| self.info_hash_allowed(hash));
+                if info_hashes.is_empty() {
+                    return Ok(Response::Failure(FailureResponse::new(
+                        "Info hash not allowed",
+                    )));
                 }
-
-                let pending_worker_responses = info_hashes_by_worker.len();
-                let pending_response = self.socket_worker_state.register_pending_response();
-                let request_id = pending_response.request_id();
-
-                for (consumer_index, info_hashes) in info_hashes_by_worker {
-                    let request = ChannelRequest::Scrape {
-                        request_id,
-                        response_consumer_id: self.socket_worker_state.response_consumer_id(),
-                        request: ScrapeRequest { info_hashes },
-                        peer_addr,
-                    };
-
-                    if self
-                        .socket_worker_state
-                        .request_senders()
-                        .send_to(consumer_index, request)
-                        .await
-                        .is_err()
-                    {
-                        pending_response.unregister();
-                        return Ok(internal_error_response());
+                let pending = self.socket_worker_state.register_pending_response();
+                let count = if self.config.swarm_workers == 1 || info_hashes.len() == 1 {
+                    let worker = calculate_request_consumer_index(&self.config, info_hashes[0]);
+                    self.send_scrape(&pending, worker, info_hashes, peer_addr)
+                        .await?;
+                    1
+                } else {
+                    let mut groups = BTreeMap::<usize, Vec<InfoHash>>::new();
+                    for hash in info_hashes {
+                        groups
+                            .entry(calculate_request_consumer_index(&self.config, hash))
+                            .or_default()
+                            .push(hash);
+                    }
+                    let count = groups.len();
+                    for (worker, group) in groups {
+                        self.send_scrape(&pending, worker, group, peer_addr).await?;
+                    }
+                    count
+                };
+                let mut files = BTreeMap::new();
+                for _ in 0..count {
+                    match pending.recv().await {
+                        ChannelResponse::Scrape { response, .. } if count == 1 => {
+                            return Ok(Response::Scrape(response))
+                        }
+                        ChannelResponse::Scrape { response, .. } => files.extend(response.files),
+                        _ => return Err(ConnectionError::UnexpectedInternalResponse),
                     }
                 }
-
-                let pending_scrape_response = PendingScrapeResponse {
-                    pending_worker_responses,
-                    stats: Default::default(),
-                };
-
-                match self
-                    .wait_for_scrape_responses(&pending_response, pending_scrape_response)
-                    .await
-                {
-                    Ok(response) => Ok(response),
-                    Err(ConnectionError::InternalResponseTimeout) => Ok(internal_error_response()),
-                    Err(ConnectionError::ResponseReceiverClosed) => Ok(internal_error_response()),
-                    Err(err) => Err(err),
-                }
+                Ok(Response::Scrape(ScrapeResponse { files }))
             }
         }
+    }
+
+    async fn send_scrape(
+        &self,
+        pending: &PendingResponseGuard,
+        worker: usize,
+        info_hashes: Vec<InfoHash>,
+        peer_addr: CanonicalSocketAddr,
+    ) -> Result<(), ConnectionError> {
+        self.socket_worker_state
+            .request_senders()
+            .send_to(
+                worker,
+                ChannelRequest::Scrape {
+                    request_id: pending.request_id(),
+                    response_consumer_id: self.socket_worker_state.response_consumer_id(),
+                    request: ScrapeRequest { info_hashes },
+                    peer_addr,
+                },
+            )
+            .await
+            .map_err(|_| ConnectionError::ResponseReceiverClosed)
     }
 
     #[inline]
@@ -464,106 +462,39 @@ where
         }
     }
 
-    async fn wait_for_announce_response(
-        &self,
-        pending_response: &PendingResponseGuard,
-    ) -> Result<aquatic_http_protocol::response::AnnounceResponse, ConnectionError> {
-        let response = response_recv_timeout(
-            self.config.network.internal_response_timeout_ms,
-            pending_response.recv(),
-        )
-        .await?
-        .ok_or(ConnectionError::ResponseReceiverClosed)?;
-
-        match response {
-            ChannelResponse::Announce { response, .. } => Ok(response),
-            ChannelResponse::Scrape { .. } => Err(ConnectionError::UnexpectedInternalResponse),
-        }
-    }
-
-    /// Wait for partial scrape responses to arrive,
-    /// return full response
-    async fn wait_for_scrape_responses(
-        &self,
-        pending_response: &PendingResponseGuard,
-        mut pending: PendingScrapeResponse,
-    ) -> Result<Response, ConnectionError> {
-        loop {
-            let response = response_recv_timeout(
-                self.config.network.internal_response_timeout_ms,
-                pending_response.recv(),
-            )
-            .await?
-            .ok_or(ConnectionError::ResponseReceiverClosed)?;
-
-            match response {
-                ChannelResponse::Scrape { response, .. } => {
-                    pending.stats.extend(response.files);
-                }
-                ChannelResponse::Announce { .. } => {
-                    return Err(ConnectionError::UnexpectedInternalResponse);
-                }
-            }
-
-            pending.pending_worker_responses -= 1;
-
-            if pending.pending_worker_responses == 0 {
-                let response = Response::Scrape(ScrapeResponse {
-                    files: pending.stats,
-                });
-
-                break Ok(response);
-            }
-        }
-    }
-
     async fn write_response(
         &mut self,
         response: &Response,
-        opt_peer_addr: Option<CanonicalSocketAddr>,
+        peer_addr: CanonicalSocketAddr,
         keep_alive: bool,
-        head: bool,
     ) -> Result<(), ConnectionError> {
-        let ResponseBuffer {
-            header_len,
-            total_len,
-        } = write_response_to_buffer(&mut self.response_buffer, response, keep_alive)?;
+        let bytes = write_response_to_buffer(&mut self.response_buffer, response, keep_alive)?;
 
-        // For HEAD, send the headers (with the body's Content-Length) but omit
-        // the body itself.
-        let end = if head { header_len } else { total_len };
-
-        write_response_bytes_to_stream(
-            &mut self.stream,
-            &self.response_buffer[..end],
-            self.config.network.enable_tls,
-        )
-        .await?;
+        write_response_bytes_to_stream(&mut self.stream, bytes, self.config.network.enable_tls)
+            .await?;
 
         #[cfg(feature = "metrics")]
         {
-            if let Some(peer_addr) = opt_peer_addr {
-                let response_type = match response {
-                    Response::Announce(_) => "announce",
-                    Response::Scrape(_) => "scrape",
-                    Response::Failure(_) => "error",
-                };
+            let response_type = match response {
+                Response::Announce(_) => "announce",
+                Response::Scrape(_) => "scrape",
+                Response::Failure(_) => "error",
+            };
 
-                let ip_version_str = peer_addr_to_ip_version_str(&peer_addr);
+            let ip_version_str = peer_addr_to_ip_version_str(&peer_addr);
 
-                ::metrics::counter!(
-                    "aquatic_responses_total",
-                    "type" => response_type,
-                    "ip_version" => ip_version_str,
-                    "worker_index" => self.worker_index_string.clone(),
-                )
-                .increment(1);
-            }
+            ::metrics::counter!(
+                "aquatic_responses_total",
+                "type" => response_type,
+                "ip_version" => ip_version_str,
+                "worker_index" => self.socket_worker_state.worker_label.clone(),
+            )
+            .increment(1);
         }
 
         #[cfg(not(feature = "metrics"))]
         {
-            let _ = opt_peer_addr;
+            let _ = peer_addr;
         }
 
         Ok(())
@@ -575,29 +506,15 @@ where
         head: bool,
     ) -> Result<(), ConnectionError> {
         let static_index = self.static_index_cache.load();
-        let ResponseBuffer {
-            header_len,
-            total_len,
-        } = write_static_index_response_to_buffer(
+        write_static_index_response_to_buffer(
             &mut self.response_buffer,
             static_index.body(),
             keep_alive,
-        )?;
-
-        let end = if head { header_len } else { total_len };
-
+            head,
+        );
         write_response_bytes_to_stream(
             &mut self.stream,
-            &self.response_buffer[..end],
-            self.config.network.enable_tls,
-        )
-        .await
-    }
-
-    async fn write_method_not_allowed_response(&mut self) -> Result<(), ConnectionError> {
-        write_response_bytes_to_stream(
-            &mut self.stream,
-            METHOD_NOT_ALLOWED_RESPONSE,
+            &self.response_buffer,
             self.config.network.enable_tls,
         )
         .await
@@ -616,16 +533,12 @@ where
     .await
 }
 
-async fn response_recv_timeout<F>(
-    duration_ms: u64,
-    future: F,
-) -> Result<Option<ChannelResponse>, ConnectionError>
+async fn dispatch_timeout<T, F>(duration_ms: u64, future: F) -> Result<T, ConnectionError>
 where
-    F: std::future::Future<Output = Option<ChannelResponse>>,
+    F: std::future::Future<Output = Result<T, ConnectionError>>,
 {
-    race(async move { Ok(future.await) }, async move {
+    race(future, async move {
         Timer::new(Duration::from_millis(duration_ms)).await;
-
         Err(ConnectionError::InternalResponseTimeout)
     })
     .await
@@ -652,82 +565,46 @@ fn calculate_request_consumer_index(config: &Config, info_hash: InfoHash) -> usi
     (info_hash.0[0] as usize) % config.swarm_workers
 }
 
-/// Byte offsets into a written response buffer, so the caller can send only the
-/// header block (HEAD) or the whole message (GET).
-struct ResponseBuffer {
-    /// Length of the header block, including the terminating `\r\n\r\n`.
-    header_len: usize,
-    /// Length of the full message (headers + body).
-    total_len: usize,
-}
-
-fn write_response_to_buffer(
-    response_buffer: &mut Vec<u8>,
+/// Reserve room before the bencode and fill the header backwards. Sending this
+/// slice avoids padding the length or shifting a large serialized body.
+fn write_response_to_buffer<'a>(
+    buffer: &'a mut Vec<u8>,
     response: &Response,
     keep_alive: bool,
-) -> Result<ResponseBuffer, ConnectionError> {
-    response_buffer.clear();
-    response_buffer.extend_from_slice(RESPONSE_HEADER_A);
-    response_buffer.extend_from_slice(RESPONSE_HEADER_CONTENT_LENGTH_PADDING);
-    response_buffer.extend_from_slice(response_header_tail(keep_alive));
-
-    let body_start = response_buffer.len();
-
-    response
-        .write_bytes(response_buffer)
-        .map_err(ConnectionError::ResponseBufferWrite)?;
-
-    response_buffer.extend_from_slice(b"\r\n");
-
-    let content_len = response_buffer.len() - body_start;
-
-    {
-        let mut buf = ::itoa::Buffer::new();
-        let content_len_bytes = buf.format(content_len).as_bytes();
-
-        let start = RESPONSE_HEADER_A.len();
-        let end = start + content_len_bytes.len();
-
-        if end > RESPONSE_HEADER_A.len() + RESPONSE_HEADER_CONTENT_LENGTH_PADDING.len() {
-            return Err(ConnectionError::ResponseBufferFull);
-        }
-
-        response_buffer[start..end].copy_from_slice(content_len_bytes);
+) -> Result<&'a [u8], ConnectionError> {
+    let tail = response_header_tail(keep_alive);
+    let body = RESPONSE_HEADER_A.len() + 20 + tail.len();
+    buffer.clear();
+    if buffer.capacity() == 0 {
+        buffer.reserve(RESPONSE_BUFFER_SIZE);
     }
-
-    Ok(ResponseBuffer {
-        header_len: body_start,
-        total_len: response_buffer.len(),
-    })
+    buffer.resize(body, 0);
+    response
+        .write_bytes(buffer)
+        .map_err(ConnectionError::ResponseBufferWrite)?;
+    let mut digits = itoa::Buffer::new();
+    let len = digits.format(buffer.len() - body).as_bytes();
+    let start = 20 - len.len();
+    let value = start + RESPONSE_HEADER_A.len();
+    buffer[start..value].copy_from_slice(RESPONSE_HEADER_A);
+    buffer[value..value + len.len()].copy_from_slice(len);
+    buffer[value + len.len()..body].copy_from_slice(tail);
+    Ok(&buffer[start..])
 }
 
 fn write_static_index_response_to_buffer(
-    response_buffer: &mut Vec<u8>,
+    buffer: &mut Vec<u8>,
     body: &[u8],
     keep_alive: bool,
-) -> Result<ResponseBuffer, ConnectionError> {
-    response_buffer.clear();
-    response_buffer.extend_from_slice(STATIC_INDEX_HEADER_A);
-
-    // Write the exact content length. Unlike the tracker hot path, the static
-    // index is a rarely-hit, fixed-size page, so there is no need to reserve a
-    // padded placeholder. Padding the value with trailing spaces produces a
-    // technically-tolerated but non-compliant `Content-Length`, which trips up
-    // strict reverse proxies (e.g. Cloudflare buffering text/html responses)
-    // and causes them to mis-frame the body.
-    let mut buf = ::itoa::Buffer::new();
-    response_buffer.extend_from_slice(buf.format(body.len()).as_bytes());
-
-    response_buffer.extend_from_slice(response_header_tail(keep_alive));
-
-    let header_len = response_buffer.len();
-
-    response_buffer.extend_from_slice(body);
-
-    Ok(ResponseBuffer {
-        header_len,
-        total_len: response_buffer.len(),
-    })
+    head: bool,
+) {
+    buffer.clear();
+    buffer.extend_from_slice(STATIC_INDEX_HEADER_A);
+    buffer.extend_from_slice(itoa::Buffer::new().format(body.len()).as_bytes());
+    buffer.extend_from_slice(response_header_tail(keep_alive));
+    if !head {
+        buffer.extend_from_slice(body);
+    }
 }
 
 fn required_peer_ip_header_missing_error(err: anyhow::Error) -> ConnectionError {
@@ -742,19 +619,6 @@ fn internal_error_response() -> Response {
     Response::Failure(FailureResponse::new("Tracker temporarily unavailable"))
 }
 
-fn request_read_error_response(err: ConnectionError) -> Result<Response, ConnectionError> {
-    match err {
-        ConnectionError::RequestParse(err) => Ok(request_parse_error_response(err)),
-        ConnectionError::RequestBufferFull => Ok(Response::Failure(FailureResponse::new(
-            "Request too large: HTTP request headers exceed the request buffer",
-        ))),
-        ConnectionError::RequestReadTimeout => Ok(Response::Failure(FailureResponse::new(
-            "Request timeout: HTTP request headers were not received in time",
-        ))),
-        err => Err(err),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::io;
@@ -767,14 +631,14 @@ mod tests {
         response::{Response, ScrapeResponse, ScrapeStatistics},
     };
 
+    use super::request_parse_error_response;
     use crate::config::Config;
 
     use super::{
-        internal_error_response, request_parse_error_response, request_read_error_response,
-        request_read_timeout, required_peer_ip_header_missing_error, response_recv_timeout,
-        write_response_bytes_to_stream, write_response_to_buffer,
-        write_static_index_response_to_buffer, ConnectionError, REQUEST_BUFFER_SIZE,
-        RESPONSE_BUFFER_SIZE, RESPONSE_HEADER_A,
+        dispatch_timeout, internal_error_response, request_read_timeout,
+        required_peer_ip_header_missing_error, write_response_bytes_to_stream,
+        write_response_to_buffer, write_static_index_response_to_buffer, ConnectionError,
+        REQUEST_BUFFER_SIZE, RESPONSE_BUFFER_SIZE, RESPONSE_HEADER_A,
     };
 
     struct PartialWriteSink {
@@ -877,9 +741,9 @@ mod tests {
             let response = request_parse_error_response(err);
             let mut response_buffer = Vec::with_capacity(RESPONSE_BUFFER_SIZE);
 
-            write_response_to_buffer(&mut response_buffer, &response, true).unwrap();
+            let bytes = write_response_to_buffer(&mut response_buffer, &response, true).unwrap();
 
-            let response = std::str::from_utf8(&response_buffer).unwrap();
+            let response = std::str::from_utf8(bytes).unwrap();
 
             assert!(
                 response.starts_with("HTTP/1.1 200 OK\r\nContent-Length: "),
@@ -892,30 +756,15 @@ mod tests {
     }
 
     #[test]
-    fn test_request_buffer_full_is_written_as_failure_response() {
-        let response = request_read_error_response(ConnectionError::RequestBufferFull).unwrap();
-        let mut response_buffer = Vec::with_capacity(RESPONSE_BUFFER_SIZE);
-
-        write_response_to_buffer(&mut response_buffer, &response, true).unwrap();
-
-        let response = std::str::from_utf8(&response_buffer).unwrap();
-
-        assert!(response.starts_with("HTTP/1.1 200 OK\r\nContent-Length: "));
-        assert!(response.contains("d14:failure reason"));
-        assert!(response.contains("Request too large"));
-    }
-
-    #[test]
-    fn test_request_read_timeout_is_written_as_failure_response() {
-        let response = request_read_error_response(ConnectionError::RequestReadTimeout).unwrap();
-
-        match response {
-            Response::Failure(response) => assert_eq!(
-                response.failure_reason,
-                "Request timeout: HTTP request headers were not received in time",
-            ),
-            _ => panic!("expected failure response"),
-        }
+    fn dispatch_timeout_covers_a_blocked_send() {
+        let result = glommio::LocalExecutorBuilder::default()
+            .make()
+            .unwrap()
+            .run(dispatch_timeout::<(), _>(5, std::future::pending()));
+        assert!(matches!(
+            result,
+            Err(ConnectionError::InternalResponseTimeout)
+        ));
     }
 
     #[test]
@@ -942,11 +791,11 @@ mod tests {
     }
 
     #[test]
-    fn response_recv_timeout_returns_inner_result_before_timer() {
+    fn dispatch_timeout_returns_inner_result_before_timer() {
         let result = glommio::LocalExecutorBuilder::default()
             .make()
             .unwrap()
-            .run(response_recv_timeout(10_000, async { None }))
+            .run(dispatch_timeout(10_000, async { Ok(None::<()>) }))
             .unwrap();
 
         assert!(result.is_none());
@@ -974,26 +823,21 @@ mod tests {
         });
         let mut response_buffer = Vec::with_capacity(RESPONSE_BUFFER_SIZE);
 
-        let written = write_response_to_buffer(&mut response_buffer, &response, true).unwrap();
-
-        assert_eq!(written.total_len, response_buffer.len());
+        let response_buffer =
+            write_response_to_buffer(&mut response_buffer, &response, true).unwrap();
         assert!(response_buffer.len() > RESPONSE_BUFFER_SIZE);
         assert!(response_buffer.starts_with(RESPONSE_HEADER_A));
-        assert!(response_buffer.ends_with(b"\r\n"));
+        assert!(response_buffer.ends_with(b"ee"));
 
         let header_end = response_buffer
             .windows(4)
             .position(|window| window == b"\r\n\r\n")
             .unwrap();
 
-        // header_len points just past the terminating CRLFCRLF, i.e. the byte
-        // boundary used to suppress the body for HEAD requests.
-        assert_eq!(written.header_len, header_end + 4);
         let header = std::str::from_utf8(&response_buffer[..header_end]).unwrap();
         let content_len = header
             .strip_prefix("HTTP/1.1 200 OK\r\nContent-Length: ")
             .unwrap()
-            .trim()
             .parse::<usize>()
             .unwrap();
 
@@ -1005,22 +849,20 @@ mod tests {
         let body = b"<!doctype html><title>aquatic</title>";
         let mut response_buffer = Vec::with_capacity(RESPONSE_BUFFER_SIZE);
 
-        let written =
-            write_static_index_response_to_buffer(&mut response_buffer, body, true).unwrap();
-
-        assert_eq!(written.total_len, response_buffer.len());
+        write_static_index_response_to_buffer(&mut response_buffer, body, true, true);
+        let head = response_buffer.clone();
+        write_static_index_response_to_buffer(&mut response_buffer, body, true, false);
 
         let response = std::str::from_utf8(&response_buffer).unwrap();
 
         let header_end = response.find("\r\n\r\n").unwrap();
-        assert_eq!(written.header_len, header_end + 4);
+        assert_eq!(head, &response_buffer[..header_end + 4]);
         let header = &response[..header_end];
         let content_len = header
             .strip_prefix(
                 "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: ",
             )
             .unwrap()
-            .trim()
             .parse::<usize>()
             .unwrap();
 
@@ -1030,9 +872,6 @@ mod tests {
         assert_eq!(content_len, body.len());
         assert!(response.ends_with("<!doctype html><title>aquatic</title>"));
 
-        // The Content-Length value must be exact, with no padding whitespace:
-        // a trailing-space value is non-compliant and breaks strict reverse
-        // proxies that buffer the response body.
         assert!(response.contains(&format!("Content-Length: {}\r\n\r\n", body.len())));
     }
 
@@ -1041,9 +880,9 @@ mod tests {
         let response = internal_error_response();
         let mut response_buffer = Vec::with_capacity(RESPONSE_BUFFER_SIZE);
 
-        write_response_to_buffer(&mut response_buffer, &response, true).unwrap();
+        let bytes = write_response_to_buffer(&mut response_buffer, &response, true).unwrap();
 
-        let response = std::str::from_utf8(&response_buffer).unwrap();
+        let response = std::str::from_utf8(bytes).unwrap();
         let header = &response[..response.find("\r\n\r\n").unwrap()];
 
         assert!(
@@ -1057,9 +896,9 @@ mod tests {
         let response = internal_error_response();
         let mut response_buffer = Vec::with_capacity(RESPONSE_BUFFER_SIZE);
 
-        write_response_to_buffer(&mut response_buffer, &response, false).unwrap();
+        let bytes = write_response_to_buffer(&mut response_buffer, &response, false).unwrap();
 
-        let response = std::str::from_utf8(&response_buffer).unwrap();
+        let response = std::str::from_utf8(bytes).unwrap();
         let header_end = response.find("\r\n\r\n").unwrap();
         let header = &response[..header_end];
 
@@ -1074,7 +913,6 @@ mod tests {
             .lines()
             .find_map(|line| line.strip_prefix("Content-Length: "))
             .unwrap()
-            .trim()
             .parse::<usize>()
             .unwrap();
 
@@ -1086,7 +924,7 @@ mod tests {
         let body = b"<!doctype html><title>aquatic</title>";
         let mut response_buffer = Vec::with_capacity(RESPONSE_BUFFER_SIZE);
 
-        write_static_index_response_to_buffer(&mut response_buffer, body, false).unwrap();
+        write_static_index_response_to_buffer(&mut response_buffer, body, false, false);
 
         let response = std::str::from_utf8(&response_buffer).unwrap();
         let header = &response[..response.find("\r\n\r\n").unwrap()];

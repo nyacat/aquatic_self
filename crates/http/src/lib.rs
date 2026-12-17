@@ -25,14 +25,8 @@ pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 const SHARED_CHANNEL_SIZE: usize = 1024;
 
 pub fn run(config: Config) -> ::anyhow::Result<()> {
+    config.validate()?;
     let mut signals = Signals::new([SIGUSR1])?;
-
-    if !(config.network.use_ipv4 || config.network.use_ipv6) {
-        return Result::Err(anyhow::anyhow!(
-            "Both use_ipv4 and use_ipv6 can not be set to false"
-        ));
-    }
-
     let state = State {
         static_index: Arc::new(ArcSwap::from_pointee(
             common::initial_static_index(&config.static_index).context("load static index")?,

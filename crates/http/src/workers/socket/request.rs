@@ -1,7 +1,6 @@
 use std::net::IpAddr;
 
 use anyhow::Context;
-use aquatic_http_protocol::request::Request;
 
 use crate::config::{Config, ReverseProxyPeerIpHeaderFormat};
 
@@ -13,6 +12,14 @@ pub enum RequestParseError {
     InvalidRequest(anyhow::Error),
     #[error("method not allowed")]
     MethodNotAllowed,
+    #[error("only GET is supported on tracker routes")]
+    TrackerMethodNotAllowed,
+    #[error("no such route")]
+    NotFound,
+    #[error("unsupported or ambiguous request body")]
+    BadFraming,
+    #[error("too many headers")]
+    TooManyHeaders,
     #[error("more data needed")]
     MoreDataNeeded,
 }
@@ -26,14 +33,15 @@ pub enum HttpMethod {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub enum HttpRequest {
-    Tracker(Request),
+pub enum HttpRequest<'a> {
+    Tracker(&'a str),
     StaticIndex,
 }
 
 /// Outcome of parsing a single request from the front of `buffer`.
-pub struct ParsedRequest {
-    pub request: HttpRequest,
+pub struct ParsedRequest<'a> {
+    pub request: HttpRequest<'a>,
+    pub keep_alive: bool,
     pub method: HttpMethod,
     /// Number of bytes consumed from `buffer`. Any bytes after this belong to
     /// a subsequent (pipelined) request and must be retained by the caller.
@@ -41,60 +49,80 @@ pub struct ParsedRequest {
     pub opt_peer_ip: Option<IpAddr>,
 }
 
-pub fn parse_request(config: &Config, buffer: &[u8]) -> Result<ParsedRequest, RequestParseError> {
+pub fn parse_request<'a>(
+    config: &Config,
+    buffer: &'a [u8],
+) -> Result<ParsedRequest<'a>, RequestParseError> {
     let mut headers = [httparse::EMPTY_HEADER; 32];
-    let mut http_request = httparse::Request::new(&mut headers);
+    let mut http = httparse::Request::new(&mut headers);
+    let httparse::Status::Complete(consumed) = http.parse(buffer).map_err(|err| match err {
+        httparse::Error::TooManyHeaders => RequestParseError::TooManyHeaders,
+        other => RequestParseError::InvalidRequest(other.into()),
+    })?
+    else {
+        return Err(RequestParseError::MoreDataNeeded);
+    };
+    let path = http
+        .path
+        .context("no http path")
+        .map_err(RequestParseError::InvalidRequest)?;
+    let location = path.split_once('?').map_or(path, |(location, _)| location);
+    let request = match location {
+        "/" | "/index.html" => HttpRequest::StaticIndex,
+        "/announce" => HttpRequest::Tracker(path),
+        "/scrape" => HttpRequest::Tracker(path),
+        _ => return Err(RequestParseError::NotFound),
+    };
+    let tracker = matches!(request, HttpRequest::Tracker(_));
+    let method = match http.method {
+        Some("GET") => HttpMethod::Get,
+        _ if tracker => return Err(RequestParseError::TrackerMethodNotAllowed),
+        Some("HEAD") => HttpMethod::Head,
+        _ => return Err(RequestParseError::MethodNotAllowed),
+    };
 
-    match http_request
-        .parse(buffer)
-        .with_context(|| "httparse")
-        .map_err(RequestParseError::InvalidRequest)?
-    {
-        httparse::Status::Complete(consumed) => {
-            let method = match http_request.method {
-                Some("GET") => HttpMethod::Get,
-                Some("HEAD") => HttpMethod::Head,
-                _ => return Err(RequestParseError::MethodNotAllowed),
-            };
-
-            let path = http_request
-                .path
-                .ok_or(anyhow::anyhow!("no http path"))
-                .map_err(RequestParseError::InvalidRequest)?;
-            let request = if path == "/" || path == "/index.html" {
-                HttpRequest::StaticIndex
-            } else {
-                HttpRequest::Tracker(
-                    Request::parse_http_get_path(path)
-                        .map_err(RequestParseError::InvalidRequest)?,
-                )
-            };
-
-            let opt_peer_ip = if config.network.runs_behind_reverse_proxy
-                && matches!(request, HttpRequest::Tracker(_))
+    // httparse's consumed count ends at the blank line. Only a bodyless request
+    // can safely hand the remaining bytes to the next iteration.
+    let mut length_seen = false;
+    let mut keep_alive = config.network.keep_alive && http.version == Some(1);
+    for header in http.headers.iter() {
+        if header.name.eq_ignore_ascii_case("Content-Length") {
+            let value = header.value.trim_ascii();
+            if length_seen || value.is_empty() || !value.iter().all(|&b| b == b'0') {
+                return Err(RequestParseError::BadFraming);
+            }
+            length_seen = true;
+        } else if header.name.eq_ignore_ascii_case("Transfer-Encoding") {
+            return Err(RequestParseError::BadFraming);
+        } else if header.name.eq_ignore_ascii_case("Connection") {
+            if header
+                .value
+                .split(|&b| b == b',')
+                .any(|token| token.trim_ascii().eq_ignore_ascii_case(b"close"))
             {
-                let header_name = &config.network.reverse_proxy_ip_header_name;
-                let header_format = config.network.reverse_proxy_ip_header_format;
-
-                match parse_forwarded_header(header_name, header_format, http_request.headers) {
-                    Ok(peer_ip) => Some(peer_ip),
-                    Err(err) => {
-                        return Err(RequestParseError::RequiredPeerIpHeaderMissing(err));
-                    }
-                }
-            } else {
-                None
-            };
-
-            Ok(ParsedRequest {
-                request,
-                method,
-                consumed,
-                opt_peer_ip,
-            })
+                keep_alive = false;
+            }
         }
-        httparse::Status::Partial => Err(RequestParseError::MoreDataNeeded),
     }
+    let opt_peer_ip = if config.network.runs_behind_reverse_proxy && tracker {
+        Some(
+            parse_forwarded_header(
+                &config.network.reverse_proxy_ip_header_name,
+                config.network.reverse_proxy_ip_header_format,
+                http.headers,
+            )
+            .map_err(RequestParseError::RequiredPeerIpHeaderMissing)?,
+        )
+    } else {
+        None
+    };
+    Ok(ParsedRequest {
+        request,
+        method,
+        consumed,
+        opt_peer_ip,
+        keep_alive,
+    })
 }
 
 fn parse_forwarded_header(
@@ -104,7 +132,7 @@ fn parse_forwarded_header(
 ) -> anyhow::Result<IpAddr> {
     if let Some(header_name) = configured_single_header_name(header_names) {
         return parse_named_forwarded_header(header_name, header_format, headers)?
-            .ok_or(anyhow::anyhow!("header not present"));
+            .context("header not present");
     }
 
     let mut saw_configured_header_name = false;
@@ -148,7 +176,7 @@ fn parse_forwarded_header_value(
         ReverseProxyPeerIpHeaderFormat::LastAddress => ::std::str::from_utf8(value)?
             .rsplit(',')
             .next()
-            .ok_or(anyhow::anyhow!("no header value"))?
+            .context("no header value")?
             .trim()
             .parse::<IpAddr>()
             .with_context(|| format!("parse {} header IP", header_name)),
@@ -324,7 +352,7 @@ mod tests {
             b"GET /health HTTP/1.1\r\nHost: example.com\r\n\r\n",
         );
 
-        assert!(matches!(res, Err(RequestParseError::InvalidRequest(_))));
+        assert!(matches!(res, Err(RequestParseError::NotFound)));
     }
 
     #[test]
@@ -394,5 +422,52 @@ mod tests {
         // Only the first request must be consumed, leaving the second intact.
         assert_eq!(parsed.consumed, first.len());
         assert_eq!(&combined.as_bytes()[parsed.consumed..], second.as_bytes());
+    }
+
+    #[test]
+    fn connection_policy_applies_to_each_message() {
+        let mut config = Config::default();
+        for (version, headers, expected) in [
+            ("1.1", "", true),
+            ("1.0", "", false),
+            ("1.1", "Connection: keep-alive, ClOsE\r\n", false),
+            (
+                "1.1",
+                "Connection: close\r\nConnection: keep-alive\r\n",
+                false,
+            ),
+            ("1.1", "Content-Length: 0\r\n", true),
+        ] {
+            let request = format!("GET / HTTP/{version}\r\n{headers}\r\n");
+            assert_eq!(
+                parse_request(&config, request.as_bytes())
+                    .unwrap()
+                    .keep_alive,
+                expected
+            );
+        }
+        config.network.keep_alive = false;
+        assert!(
+            !parse_request(&config, b"GET / HTTP/1.1\r\n\r\n")
+                .unwrap()
+                .keep_alive
+        );
+    }
+
+    #[test]
+    fn does_not_reuse_unconsumed_bodies() {
+        for header in [
+            "Content-Length: 4",
+            "Content-Length: -1",
+            "Content-Length: 0\r\nContent-Length: 0",
+            "Transfer-Encoding: chunked",
+            "Content-Length: 0\r\nTransfer-Encoding: identity",
+        ] {
+            let req = format!("GET / HTTP/1.1\r\n{header}\r\n\r\n");
+            assert!(matches!(
+                parse_request(&Config::default(), req.as_bytes()),
+                Err(RequestParseError::BadFraming)
+            ));
+        }
     }
 }
