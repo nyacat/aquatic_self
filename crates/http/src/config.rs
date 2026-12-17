@@ -96,6 +96,10 @@ impl Config {
             self.protocol.peer_announce_interval > 0,
             "peer_announce_interval must be positive"
         );
+        ensure!(
+            !self.protocol.enable_scrape || self.protocol.max_scrape_torrents > 0,
+            "max_scrape_torrents must be positive when scrape is enabled"
+        );
         #[cfg(feature = "metrics")]
         ensure!(
             self.metrics.torrent_count_update_interval > 0,
@@ -244,6 +248,8 @@ impl Default for NetworkConfig {
 #[derive(Clone, Debug, PartialEq, TomlConfig, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ProtocolConfig {
+    /// Register /scrape. Disabled requests return 404 without entering the tracker.
+    pub enable_scrape: bool,
     /// Maximum number of torrents per whole scrape request before partitioning
     pub max_scrape_torrents: usize,
     /// Maximum number of requested peers to accept in announce request
@@ -255,6 +261,7 @@ pub struct ProtocolConfig {
 impl Default for ProtocolConfig {
     fn default() -> Self {
         Self {
+            enable_scrape: false,
             max_scrape_torrents: 100,
             max_peers: 50,
             peer_announce_interval: 120,
@@ -326,6 +333,10 @@ mod tests {
             |cfg: &mut Config| cfg.network.internal_response_timeout_ms = 0,
             |cfg: &mut Config| cfg.cleaning.torrent_cleaning_interval = 0,
             |cfg: &mut Config| cfg.cleaning.connection_cleaning_interval = 0,
+            |cfg: &mut Config| {
+                cfg.protocol.enable_scrape = true;
+                cfg.protocol.max_scrape_torrents = 0;
+            },
             |cfg: &mut Config| {
                 cfg.network.runs_behind_reverse_proxy = true;
                 cfg.network.reverse_proxy_ip_header_name = " , ".into();

@@ -70,7 +70,7 @@ pub fn parse_request<'a>(
     let request = match location {
         "/" | "/index.html" => HttpRequest::StaticIndex,
         "/announce" => HttpRequest::Tracker(path),
-        "/scrape" => HttpRequest::Tracker(path),
+        "/scrape" if config.protocol.enable_scrape => HttpRequest::Tracker(path),
         _ => return Err(RequestParseError::NotFound),
     };
     let tracker = matches!(request, HttpRequest::Tracker(_));
@@ -467,6 +467,25 @@ mod tests {
             assert!(matches!(
                 parse_request(&Config::default(), req.as_bytes()),
                 Err(RequestParseError::BadFraming)
+            ));
+        }
+    }
+
+    #[test]
+    fn scrape_route_opt_in_and_tracker_is_get_only() {
+        let mut cfg = Config::default();
+        let bytes = b"GET /scrape?bad HTTP/1.1\r\n\r\n";
+        assert!(matches!(
+            parse_request(&cfg, bytes),
+            Err(RequestParseError::NotFound)
+        ));
+        cfg.protocol.enable_scrape = true;
+        assert!(parse_request(&cfg, bytes).is_ok());
+        for route in ["announce", "scrape"] {
+            let req = format!("HEAD /{route} HTTP/1.1\r\n\r\n");
+            assert!(matches!(
+                parse_request(&cfg, req.as_bytes()),
+                Err(RequestParseError::TrackerMethodNotAllowed)
             ));
         }
     }
