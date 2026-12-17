@@ -132,6 +132,8 @@ pub struct TorrentMap<I: Ip> {
 
 impl<I: Ip> TorrentMap<I> {
     fn new(worker_index: usize, ipv4: bool) -> Self {
+        #[cfg(not(feature = "metrics"))]
+        let _ = (worker_index, ipv4);
         #[cfg(feature = "metrics")]
         let peer_gauge = if ipv4 {
             ::metrics::gauge!(
@@ -178,18 +180,29 @@ impl<I: Ip> TorrentMap<I> {
         peer_ip_address: I,
         request: AnnounceRequest,
     ) -> (usize, usize, Vec<ResponsePeer<I>>) {
-        self.torrents
-            .entry(request.info_hash)
-            .or_default()
-            .upsert_peer_and_get_response_peers(
-                config,
-                rng,
-                request,
-                peer_ip_address,
-                valid_until,
-                #[cfg(feature = "metrics")]
-                &self.peer_gauge,
-            )
+        let hash = request.info_hash;
+        let stopped = request.event == AnnounceEvent::Stopped;
+        let torrent = if stopped {
+            let Some(torrent) = self.torrents.get_mut(&hash) else {
+                return (0, 0, Vec::new());
+            };
+            torrent
+        } else {
+            self.torrents.entry(hash).or_default()
+        };
+        let response = torrent.upsert_peer_and_get_response_peers(
+            config,
+            rng,
+            request,
+            peer_ip_address,
+            valid_until,
+            #[cfg(feature = "metrics")]
+            &self.peer_gauge,
+        );
+        if stopped && response.0 == 0 && response.1 == 0 {
+            self.torrents.swap_remove(&hash);
+        }
+        response
     }
 
     fn handle_scrape_request(&mut self, config: &Config, request: ScrapeRequest) -> ScrapeResponse {
@@ -225,6 +238,7 @@ impl<I: Ip> TorrentMap<I> {
         access_list_cache: &mut AccessListCache,
         now: SecondsSinceServerStart,
     ) {
+        #[cfg(feature = "metrics")]
         let mut total_num_peers = 0;
 
         self.torrents.retain(|info_hash, torrent_data| {
@@ -240,12 +254,17 @@ impl<I: Ip> TorrentMap<I> {
                 TorrentData::Large(t) => t.clean_and_get_num_peers(now),
             };
 
-            total_num_peers += num_peers as u64;
+            #[cfg(feature = "metrics")]
+            {
+                total_num_peers += num_peers as u64;
+            }
 
             num_peers > 0
         });
 
-        self.torrents.shrink_to_fit();
+        if self.torrents.capacity() / 4 > self.torrents.len() {
+            self.torrents.shrink_to_fit();
+        }
 
         #[cfg(feature = "metrics")]
         self.peer_gauge.set(total_num_peers as f64);
@@ -268,7 +287,7 @@ impl<I: Ip> TorrentData<I> {
         #[cfg(feature = "metrics")] peer_gauge: &::metrics::Gauge,
     ) -> (usize, usize, Vec<ResponsePeer<I>>) {
         let max_num_peers_to_take = match request.numwant {
-            Some(0) | None => config.protocol.max_peers,
+            None => config.protocol.max_peers,
             Some(numwant) => numwant.min(config.protocol.max_peers),
         };
 
@@ -315,6 +334,9 @@ impl<I: Ip> TorrentData<I> {
                 ((seeders, leechers, response_peers), opt_removed_peer)
             }
         };
+
+        #[cfg(not(feature = "metrics"))]
+        let _ = opt_removed_peer;
 
         match status {
             PeerStatus::Leeching | PeerStatus::Seeding => {
@@ -463,23 +485,14 @@ impl<I: Ip> LargePeerMap<I> {
             self.peers.keys().copied().collect()
         } else {
             let middle_index = self.peers.len() / 2;
-            let num_to_take_per_half = max_num_peers_to_take / 2;
-
-            let offset_half_one = {
-                let from = 0;
-                let to = usize::max(1, middle_index - num_to_take_per_half);
-
-                rng.random_range(from..to)
-            };
-            let offset_half_two = {
-                let from = middle_index;
-                let to = usize::max(middle_index + 1, self.peers.len() - num_to_take_per_half);
-
-                rng.random_range(from..to)
-            };
-
-            let end_half_one = offset_half_one + num_to_take_per_half;
-            let end_half_two = offset_half_two + num_to_take_per_half;
+            // Randomize which half supplies an odd extra peer, including numwant=1.
+            let first = max_num_peers_to_take / 2
+                + usize::from(max_num_peers_to_take % 2 == 1 && rng.random_bool(0.5));
+            let second = max_num_peers_to_take - first;
+            let offset_half_one = rng.random_range(0..=middle_index - first);
+            let offset_half_two = rng.random_range(middle_index..=self.peers.len() - second);
+            let end_half_one = offset_half_one + first;
+            let end_half_two = offset_half_two + second;
 
             let mut peers = Vec::with_capacity(max_num_peers_to_take);
 
@@ -498,14 +511,16 @@ impl<I: Ip> LargePeerMap<I> {
         self.peers.retain(|_, peer| {
             let keep = peer.valid_until.valid(now);
 
-            if (!keep) & peer.is_seeder {
+            if !keep && peer.is_seeder {
                 self.num_seeders -= 1;
             }
 
             keep
         });
 
-        self.peers.shrink_to_fit();
+        if self.peers.capacity() / 4 > self.peers.len() {
+            self.peers.shrink_to_fit();
+        }
 
         self.peers.len()
     }
@@ -540,6 +555,66 @@ impl PeerStatus {
             Self::Seeding
         } else {
             Self::Leeching
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stopped_does_not_create_or_retain_an_empty_swarm() {
+        let mut map = TorrentMap::new(0, true);
+        let mut rng: rand::rngs::SmallRng = rand::make_rng();
+        let cfg = Config::default();
+        let mut request = AnnounceRequest::parse_query_string(
+            "info_hash=aaaaaaaaaaaaaaaaaaaa&peer_id=-qB5100-123456789012&port=5555&uploaded=0&downloaded=0&left=0",
+        ).unwrap();
+        for (event, port, peers, torrents) in [
+            (AnnounceEvent::Stopped, 1, 0, 0),
+            (AnnounceEvent::Started, 1, 0, 1),
+            (AnnounceEvent::Started, 2, 1, 1),
+            (AnnounceEvent::Stopped, 1, 1, 1),
+            (AnnounceEvent::Stopped, 2, 0, 0),
+        ] {
+            request.event = event;
+            request.port = port;
+            let (seeders, _, _) = map.upsert_peer_and_get_response_peers(
+                &cfg,
+                &mut rng,
+                ValidUntil::new_raw(SecondsSinceServerStart::new_raw(10)),
+                Ipv4Addr::LOCALHOST,
+                request.clone(),
+            );
+            assert_eq!((seeders, map.torrents.len()), (peers, torrents));
+        }
+    }
+
+    #[test]
+    fn returns_exact_peer_count_even_for_odd_limits() {
+        let mut rng: rand::rngs::SmallRng = rand::make_rng();
+        let mut map = LargePeerMap {
+            num_seeders: 0,
+            peers: IndexMap::default(),
+        };
+        for port in 1..=12 {
+            map.insert(
+                ResponsePeer {
+                    ip_address: Ipv4Addr::LOCALHOST,
+                    port,
+                },
+                Peer {
+                    is_seeder: false,
+                    valid_until: ValidUntil::new_raw(SecondsSinceServerStart::new_raw(10)),
+                },
+            );
+            for wanted in 0..=13 {
+                let mut peers = map.extract_response_peers(&mut rng, wanted);
+                peers.sort_unstable_by_key(|p| p.port);
+                peers.dedup();
+                assert_eq!(peers.len(), wanted.min(usize::from(port)));
+            }
         }
     }
 }
