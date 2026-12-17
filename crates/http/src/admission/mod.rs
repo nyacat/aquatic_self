@@ -1,8 +1,10 @@
 //! Shared HTTP tracker policy. No file I/O or locks across await points.
 mod identity;
+mod networks;
 
 use std::net::IpAddr;
 
+use anyhow::ensure;
 use aquatic_http_protocol::{
     request::Request,
     response::{FailureResponse, Response},
@@ -10,19 +12,31 @@ use aquatic_http_protocol::{
 
 use crate::config::{ClientConfig, Config};
 use identity::Identity;
+use networks::Networks;
 
 pub(crate) struct Admission {
     config: ClientConfig,
     identity: Identity,
+    proxies: Networks,
 }
 
 impl Admission {
     pub(crate) fn new(config: &Config) -> anyhow::Result<Self> {
         let cfg = &config.clients;
+        let proxies = Networks::parse(config.network.trusted_proxies.iter().map(String::as_str))?;
+        ensure!(
+            !config.network.runs_behind_reverse_proxy || !proxies.is_empty(),
+            "Empty trusted proxy list"
+        );
         Ok(Self {
             identity: Identity::new(cfg)?,
+            proxies,
             config: cfg.clone(),
         })
+    }
+
+    pub(crate) fn trusts(&self, ip: IpAddr) -> bool {
+        self.proxies.contains(ip.to_canonical())
     }
 
     pub(crate) fn admit(

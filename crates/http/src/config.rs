@@ -109,6 +109,10 @@ impl Config {
             "torrent_count_update_interval must be positive"
         );
         if network.runs_behind_reverse_proxy {
+            ensure!(
+                !network.trusted_proxies.is_empty(),
+                "Specify trusted_proxies in reverse proxy mode"
+            );
             for name in network
                 .reverse_proxy_ip_header_name
                 .split(',')
@@ -239,8 +243,13 @@ pub struct NetworkConfig {
     /// More info on what can go wrong when running behind reverse proxies:
     /// https://adam-p.ca/blog/2022/03/x-forwarded-for/
     pub runs_behind_reverse_proxy: bool,
+    /// IPs or CIDRs allowed to supply client IP headers in proxy mode.
+    /// Include every trusted origin proxy. All other TCP sources are rejected.
+    pub trusted_proxies: Vec<String>,
     /// Name of header set by reverse proxy to indicate peer ip.
     ///
+    /// Cloudflare origins should use only CF-Connecting-IP and include the
+    /// Cloudflare IP ranges in trusted_proxies. This header must be a single IP.
     /// A comma-separated list may be used when several trusted proxies set
     /// different headers. Earlier names have higher precedence.
     pub reverse_proxy_ip_header_name: String,
@@ -275,6 +284,7 @@ impl Default for NetworkConfig {
             request_read_timeout_ms: 10_000,
             internal_response_timeout_ms: 10_000,
             runs_behind_reverse_proxy: false,
+            trusted_proxies: vec!["127.0.0.1".into(), "::1".into()],
             reverse_proxy_ip_header_name: "X-Forwarded-For".into(),
             reverse_proxy_ip_header_format: Default::default(),
             set_only_ipv6: true,

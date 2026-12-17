@@ -273,6 +273,13 @@ impl ListenerState {
         while let Some(stream) = incoming.next().await {
             match stream {
                 Ok(stream) => {
+                    if self.config.network.runs_behind_reverse_proxy
+                        && !stream
+                            .peer_addr()
+                            .is_ok_and(|addr| self.socket_worker_state.admission.trusts(addr.ip()))
+                    {
+                        continue;
+                    }
                     let opt_valid_until = ValidUntil::new(
                         self.server_start_instant,
                         self.config.cleaning.max_connection_idle,

@@ -15,6 +15,15 @@ fn allowed(policy: &Admission, ip: IpAddr) -> bool {
 }
 
 #[test]
+fn mapped_ipv4_cidrs_match_only_the_corresponding_ipv4_network() {
+    let nets = Networks::parse(["::ffff:192.0.2.0/120", "2001:db8::/32"].into_iter()).unwrap();
+    assert!(nets.contains("192.0.2.1".parse().unwrap()));
+    assert!(!nets.contains("192.0.3.1".parse().unwrap()));
+    assert!(nets.contains("2001:db8::1".parse().unwrap()));
+    assert!(!nets.contains("2001:db9::1".parse().unwrap()));
+}
+
+#[test]
 fn default_pairs_and_explicit_extension() {
     let mut config = Config::default();
     config.clients.extra_clients.push("-XY=NewClient".into());

@@ -167,6 +167,16 @@ fn parse_named_forwarded_header(
     header_format: ReverseProxyPeerIpHeaderFormat,
     headers: &[httparse::Header<'_>],
 ) -> anyhow::Result<Option<IpAddr>> {
+    if header_name.eq_ignore_ascii_case("CF-Connecting-IP") {
+        let mut matches = headers
+            .iter()
+            .filter(|h| h.name.eq_ignore_ascii_case(header_name));
+        if let Some(first) = matches.next() {
+            anyhow::ensure!(matches.next().is_none(), "ambiguous CF-Connecting-IP");
+            return Ok(Some(std::str::from_utf8(first.value)?.trim().parse()?));
+        }
+        return Ok(None);
+    }
     for header in headers.iter().rev() {
         if header.name.eq_ignore_ascii_case(header_name) {
             return parse_forwarded_header_value(header_name, header_format, header.value)
